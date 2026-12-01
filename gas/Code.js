@@ -541,6 +541,8 @@ function getRows_(sheet) {
     if (row[0] === '' || row[0] === null) continue;
     var obj = {};
     for (var c = 0; c < headers.length; c++) obj[headers[c]] = row[c];
+    // Stock names are matched by text on the forms: spaces typed before / after one (also on rows saved earlier) are dropped.
+    if (obj.StockType !== undefined) obj.Name = String(obj.Name).trim();
     obj._row = r + 1; // 1-based sheet row number, for update/delete
     rows.push(obj);
   }
@@ -2071,7 +2073,7 @@ function saveStockItem(token, item) {
       var obj = Object.assign({}, existing || {}, {
         PackUnit: packUnit, PackSize: packSize, SmallPrice: smallPrice,
         ItemID: isNew ? ('ST' + nextSeq_('STOCK', 4)) : item.id,
-        Name: item.name, Category: item.category, Unit: item.unit,
+        Name: String(item.name).trim(), Category: item.category, Unit: item.unit,
         Qty: isNew ? initialQty : (Number(existing.Qty) || 0),
         CreatedAt: isNew ? nowStr_() : existing.CreatedAt, UpdatedAt: nowStr_(),
         StockType: stockTypeFrom_(item.type),

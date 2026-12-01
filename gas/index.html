@@ -3782,10 +3782,10 @@ var LOGIN_IMAGE_URL = <?!= JSON.stringify(loginImageUrl || '') ?>;
         '</div>' +
       '</div>';
 
-    // รายการถือยาเข้า (ลูกค้านำยามาเอง) — not charged, no stock.
+    // รายการถือยาเข้า (ลูกค้านำยามาเอง) — typed by hand (no stock suggestions), not charged, no stock.
     var ownMedRows = d.ownMedItems.map(function (m, i) {
       return gridRow('minmax(0,1fr) 80px 40px', [
-        '<input type="text" list="dlMedicineStock" autocomplete="off" placeholder="ชื่อยา" value="' + esc(m.name) + '" data-bind="ownMedItems.' + i + '.name" style="' + inputStyle + '">',
+        '<input type="text" autocomplete="off" placeholder="ชื่อยา" value="' + esc(m.name) + '" data-bind="ownMedItems.' + i + '.name" style="' + inputStyle + '">',
         numInput('ownMedItems.' + i + '.qty', m.qty, 'จำนวน'), removeBtn('remove-line-row', 'ownMedItems:' + i)
       ]);
     }).join('');
@@ -3807,7 +3807,7 @@ var LOGIN_IMAGE_URL = <?!= JSON.stringify(loginImageUrl || '') ?>;
     // รายการ Messenger/พัสดุ — medicine sent out; recorded only, not charged, no stock.
     var messengerRows = d.messengerItems.map(function (m, i) {
       return gridRow('minmax(0,1fr) 70px 130px 40px', [
-        '<input type="text" list="dlMedicineStock" autocomplete="off" placeholder="ชื่อยา" value="' + esc(m.name) + '" data-bind="messengerItems.' + i + '.name" style="' + inputStyle + '">',
+        '<input type="text" list="dlMedicineStock" autocomplete="off" placeholder="ชื่อยา (เลือกจากรายการ หรือพิมพ์เอง)" value="' + esc(m.name) + '" data-bind="messengerItems.' + i + '.name" style="' + inputStyle + '">',
         numInput('messengerItems.' + i + '.qty', m.qty, 'จำนวน'),
         '<input type="text" placeholder="หมายเหตุ / เลขพัสดุ" value="' + esc(m.note) + '" data-bind="messengerItems.' + i + '.note" style="' + inputStyle + '">',
         removeBtn('remove-line-row', 'messengerItems:' + i)
@@ -7216,7 +7216,7 @@ var LOGIN_IMAGE_URL = <?!= JSON.stringify(loginImageUrl || '') ?>;
     var stockPick = bindPath.match(STOCK_NAME_PICK_RE);
     if (stockPick) {
       var stockLine = getPath(state.draft, stockPick[1] + '.' + stockPick[2]);
-      var stockItem = stockItemsOfType(stockPick[1] === 'supplies' ? 'supply' : (stockPick[1] === 'oralMedItems' ? 'oral' : 'medicine')).filter(function (s) { return s.name === val; })[0];
+      var stockItem = stockItemsOfType(stockPick[1] === 'supplies' ? 'supply' : (stockPick[1] === 'oralMedItems' ? 'oral' : 'medicine')).filter(function (s) { return s.name === String(val).trim(); })[0];
       if (stockLine) {
         stockLine.itemId = stockItem ? stockItem.id : '';
         if (stockPick[1] !== 'supplies') setLinePack(stockLine, stockItem);
