@@ -771,8 +771,15 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
    * answer for CALL_STUCK_MS and nothing would be lost (no form open, no save on its way) — else only a toast. Opened straight
    * at /exec nobody listens, so a dialog asks for F5. Reads that can be slow by themselves (SLOW_READS) get SLOW_STUCK_MS.
    * Calls fired together fail together more often (executions log: "Failed 0 s", our code never ran), so at most READ_SLOTS
-   * reads run at once (saves never wait), and a read with no answer in CALL_RETRY_MS is sent once more (first answer wins). */
+   * reads run at once (saves never wait), and a read with no answer in CALL_RETRY_MS is sent once more (first answer wins).
+   * A save is sent again only when it came back as failed (never because it is slow), and only the RESEND_WRITES whose
+   * payloads all carry a clientKey: the server answers a key it has already saved from cache. */
   var CALL_STUCK_MS = 45000, SLOW_STUCK_MS = 90000, CALL_RETRY_MS = 20000, writesInFlight = 0, reloadAsked = false;
+  var RESEND_WRITES = { saveRecord: 1, payRecord: 1, saveMedWithdrawal: 1, saveWithdrawalAndRecord: 1 }, WRITE_RESEND_MS = [1500, 4000];
+  function keyedSave(fnName, args) {
+    var payloads = args.filter(function (a) { return a && typeof a === 'object'; });
+    return !!RESEND_WRITES[fnName] && payloads.length > 0 && payloads.every(function (p) { return p.clientKey; });
+  }
   var READ_SLOTS = 3, readsRunning = 0, readQueue = [];
   function readSlot(start) { if (readsRunning < READ_SLOTS) { readsRunning++; start(); } else readQueue.push(start); }
   function readDone() { readsRunning--; var next = readQueue.shift(); if (next) { readsRunning++; next(); } }
@@ -831,14 +838,19 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
         if (!write) readDone();
         (ok ? resolve : reject)(val);
       };
+      var resends = write && keyedSave(fnName, args) ? WRITE_RESEND_MS.slice() : [];
       var send = function () {
         pending++;
         var runner = google.script.run
           .withSuccessHandler(function (res) { pending--; finish(true, res); })
-          .withFailureHandler(function (err) { pending--; if (!pending) finish(false, err); }); // a resent read may still answer
+          .withFailureHandler(function (err) {
+            pending--;
+            if (pending) return; // a resent read may still answer
+            if (resends.length) timers.push(setTimeout(send, resends.shift())); else finish(false, err);
+          });
         runner[fnName].apply(runner, args);
       };
-      if (write) { send(); return; } // a save goes at once and is never sent twice
+      if (write) { send(); return; } // a save goes at once
       readSlot(function () {
         send();
         var slow = SLOW_READS[fnName];
@@ -4130,6 +4142,7 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
     ['chargedMedItems', 'oralMedItems'].forEach(function (k) {
       payload[k] = (payload[k] || []).map(function (l) { var p = linePack(l); return Object.assign({}, l, { packSize: p.size, packUnit: p.unit, smallPrice: p.size > 1 && l.smallPrice != null ? l.smallPrice : '' }); });
     });
+    payload.clientKey = saveKey(state.draft, payload);
     if (state.draft._heldWd) { saveHeldRecord(state.draft._heldWd, payload, thenPay, complete); return; } // its จัดยา goes with it
     call('saveRecord', session.token, payload).then(function (res) { recordSaved(res.data, thenPay, complete); });
   }
@@ -4366,6 +4379,7 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
       if (!(rem > 0) || d.payments.slice(0, -1).some(function (p) { return !(Number(p.amount) > 0); })) { toast('error', 'กรุณากรอกยอดของแต่ละวิธีชำระให้ครบ (มากกว่า 0) และรวมกันเท่ากับยอดชำระ'); return; }
       payload.payments = d.payments.map(function (p, i) { return { method: p.method, amount: i === d.payments.length - 1 ? rem : Number(p.amount) }; });
     }
+    payload.clientKey = saveKey(d, [d.id, payload]);
     call('payRecord', session.token, d.id, payload).then(function () {
       toast('success', d.status === 'paid' ? 'บันทึกการชำระเงินแล้ว' : 'บันทึกสถานะแล้ว');
       closeModal();
@@ -5208,6 +5222,13 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
    * after a lost answer harmless (the server answers it from cache instead of saving again). ---- */
   var WD_HOLD_MS = 60000, WD_HELD_KEY = 'valin_pending_wd';
   function newClientKey() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 10); }
+  /** The clientKey for saving this form: the same while what is sent is the same, so pressing บันทึก again after a lost
+   * answer is not a second save; a changed form is a new save. */
+  function saveKey(draft, content) {
+    var sig = JSON.stringify(content);
+    if (draft._saveSig !== sig) { draft._saveSig = sig; draft._saveKey = newClientKey(); }
+    return draft._saveKey;
+  }
   function storeHeldWd() {
     try {
       var p = state.pendingWd;

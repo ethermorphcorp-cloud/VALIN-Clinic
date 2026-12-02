@@ -399,9 +399,11 @@ var CONFIG = {
     DASH_TTL: 1800, // 30 min — safe because correctness comes from the version bump, not the TTL
     // The stamp of each cached list the browser keeps (master / patients / stock, see dataVersion_).
     DATA_VERSION_PREFIX: 'DATAVER_',
-    // saveMedWithdrawal's answer per browser clientKey, so a resent save is not saved twice.
+    // A save's answer per browser clientKey, so a resent save is not saved twice (see seenSave_).
     WITHDRAW_KEY_PREFIX: 'WDKEY_',
-    WITHDRAW_KEY_TTL: 21600
+    RECORD_KEY_PREFIX: 'RECKEY_',
+    PAY_KEY_PREFIX: 'PAYKEY_',
+    SAVE_KEY_TTL: 21600
   },
   PAGE_SIZE_DEFAULT: 15
 };
@@ -1298,6 +1300,21 @@ function safeCall_(fn) {
     else if (msg.indexOf('AUTH: ') === 0) msg = msg.substring('AUTH: '.length);
     return { ok: false, message: msg };
   }
+}
+
+/*
+ * clientKey: the browser's id for one save. Sent again (a retry after a lost answer), it gets the first answer back instead
+ * of saving twice. Call seenSave_ with the script lock held (so a resend waits for the first one to finish) and keepSave_
+ * with the answer of a save that went through; a refused or failed save is not remembered.
+ */
+function seenSave_(prefix, clientKey) {
+  if (!clientKey) return null;
+  try { var raw = CacheService.getScriptCache().get(prefix + String(clientKey).slice(0, 64)); return raw ? JSON.parse(raw) : null; }
+  catch (e) { return null; } // no cache: no dedupe this time
+}
+function keepSave_(prefix, clientKey, result) {
+  if (clientKey) { try { CacheService.getScriptCache().put(prefix + String(clientKey).slice(0, 64), JSON.stringify(result), CONFIG.CACHE.SAVE_KEY_TTL); } catch (e) { /* no dedupe this time */ } }
+  return result;
 }
 
 /** Only keeps keys with non-empty values — used so filter objects only apply the filters actually set. */
@@ -3575,6 +3592,8 @@ function saveRecord(token, record) {
     lock.waitLock(30000);
     beginWriteScope_();
     try {
+      var seen = seenSave_(CONFIG.CACHE.RECORD_KEY_PREFIX, record.clientKey);
+      if (seen) return seen;
       var sheet = getSheet_(CONFIG.SHEETS.RECORDS);
       var isNew = !record.id;
       var patientRows = getRows_(getSheet_(CONFIG.SHEETS.PATIENTS));
@@ -3766,7 +3785,7 @@ function saveRecord(token, record) {
       bumpDashboardCacheVersion_(); // Round 19 item 4: treatment records feed dashboard totals
       // The snapshot carries whatever top-up was just written onto this record.
       var savedRow = postWriteRows.filter(function (r) { return r.RID === obj.RID; })[0];
-      return { ok: true, data: mapRecordOut_(savedRow || Object.assign({ _row: 0 }, obj)) };
+      return keepSave_(CONFIG.CACHE.RECORD_KEY_PREFIX, record.clientKey, { ok: true, data: mapRecordOut_(savedRow || Object.assign({ _row: 0 }, obj)) });
     } finally {
       endWriteScope_();
       lock.releaseLock();
@@ -3880,6 +3899,8 @@ function payRecord(token, rid, payload) {
     var lock = LockService.getScriptLock();
     lock.waitLock(30000);
     try {
+      var seen = seenSave_(CONFIG.CACHE.PAY_KEY_PREFIX, payload.clientKey);
+      if (seen) return seen;
       var sheet = getSheet_(CONFIG.SHEETS.RECORDS);
       var record = getRowById_(sheet, CONFIG.HEADERS.Records, rid);
       if (!record) throw ValidationError_('ไม่พบข้อมูลการรักษา');
@@ -3912,7 +3933,7 @@ function payRecord(token, rid, payload) {
       if ((oldStatus === 'cancelled') !== (status === 'cancelled')) recomputeRecordDoctors_(null, updated);
       writeAudit_(session, 'PAY', 'Record', rid, status + ' ' + (updated.PaymentMethod || ''));
       bumpDashboardCacheVersion_();
-      return { ok: true, data: mapRecordOut_(updated) };
+      return keepSave_(CONFIG.CACHE.PAY_KEY_PREFIX, payload.clientKey, { ok: true, data: mapRecordOut_(updated) });
     } finally {
       lock.releaseLock();
     }
@@ -4203,11 +4224,8 @@ function saveMedWithdrawal(token, payload) {
     lock.waitLock(30000);
     beginWriteScope_();
     try {
-      // clientKey: the browser's id for this save — sent again (a retry after a lost answer), it gets the first answer back
-      // instead of a second withdrawal.
-      var keyCk = payload.clientKey ? CONFIG.CACHE.WITHDRAW_KEY_PREFIX + String(payload.clientKey).slice(0, 64) : '';
-      var seen = keyCk ? CacheService.getScriptCache().get(keyCk) : null;
-      if (seen) return JSON.parse(seen);
+      var seen = seenSave_(CONFIG.CACHE.WITHDRAW_KEY_PREFIX, payload.clientKey);
+      if (seen) return seen;
       var patient = payload.patientId ? getRows_(getSheet_(CONFIG.SHEETS.PATIENTS)).filter(function (p) { return p.ID === payload.patientId; })[0] : null;
       if (payload.patientId && !patient) throw ValidationError_('ไม่พบข้อมูลคนไข้ที่เลือก');
       var sales = getRows_(getSheet_(CONFIG.SHEETS.SALES)).filter(function (s) { return s.SalesID === payload.salesId; })[0];
@@ -4255,9 +4273,7 @@ function saveMedWithdrawal(token, payload) {
       appendRow_(getSheet_(CONFIG.SHEETS.RECORDS), CONFIG.HEADERS.Records, rec);
       writeAudit_(session, 'CREATE', 'MedWithdrawal', rows.map(function (r) { return r.WithdrawID; }).join(','), patientName + ' x' + rows.length + ' → ' + rid);
       bumpDashboardCacheVersion_();
-      var result = { ok: true, data: { ids: rows.map(function (r) { return r.WithdrawID; }), recordId: rid, newPatientId: newPatientId } };
-      if (keyCk) { try { CacheService.getScriptCache().put(keyCk, JSON.stringify(result), CONFIG.CACHE.WITHDRAW_KEY_TTL); } catch (e) { /* no dedupe this time */ } }
-      return result;
+      return keepSave_(CONFIG.CACHE.WITHDRAW_KEY_PREFIX, payload.clientKey, { ok: true, data: { ids: rows.map(function (r) { return r.WithdrawID; }), recordId: rid, newPatientId: newPatientId } });
     } finally {
       endWriteScope_();
       lock.releaseLock();
