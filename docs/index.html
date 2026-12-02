@@ -10,20 +10,55 @@
   Opens the Apps Script web app full-screen inside this page. Apps Script puts its "สร้างโดยผู้ใช้ Google Apps Script"
   banner only on the page it serves directly; embedded here (the app allows framing: XFrameOptionsMode.ALLOWALL) it is not shown.
   Everything after "?" (e.g. ?page=stock&t=...) is passed on to the app.
+
+  Google now and then never answers the web app (HTTP 500 "DEADLINE_EXCEEDED" after ~2 minutes), for the page or for a call
+  inside it. The app posts {valin:'ready'} once it runs and {valin:'reload'} when a call has hung; no 'ready' within READY_MS
+  reloads the frame too. At most MAX_AUTO reloads in a row on their own, then a button.
 -->
 <style>
   html, body { margin: 0; height: 100%; background: #1E3A72; overflow: hidden; }
   iframe { position: fixed; inset: 0; width: 100%; height: 100%; height: 100dvh; border: 0; background: #fff; }
   noscript { color: #fff; font: 16px sans-serif; display: block; padding: 24px; }
   noscript a { color: #fff; }
+  #stuck { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+    background: #1E3A72; color: #fff; font: 15px/1.5 "Noto Sans Thai", sans-serif; text-align: center; padding: 24px; }
+  #stuck[hidden] { display: none; }
+  #stuck button { font: inherit; font-weight: 600; color: #1E3A72; background: #fff; border: 0; border-radius: 10px; padding: 10px 22px; cursor: pointer; }
 </style>
 </head>
 <body>
 <iframe id="app" title="VALIN CLINIC" allow="camera; microphone; clipboard-read; clipboard-write; fullscreen; geolocation" referrerpolicy="no-referrer-when-downgrade"></iframe>
+<div id="stuck" hidden><div>เซิร์ฟเวอร์ของ Google ไม่ตอบ<br>ลองโหลดใหม่ให้แล้วหลายครั้ง</div><button type="button">ลองอีกครั้ง</button></div>
 <noscript>ต้องเปิด JavaScript — <a href="https://script.google.com/macros/s/AKfycbz08tq5EhnhPw0aSqhG7t0yT37mye_i9jX1B9mLxfU8mVVXVawfjTmZQlB6sLVlJu57/exec">เปิดระบบโดยตรง</a></noscript>
 <script>
   var EXEC = 'https://script.google.com/macros/s/AKfycbz08tq5EhnhPw0aSqhG7t0yT37mye_i9jX1B9mLxfU8mVVXVawfjTmZQlB6sLVlJu57/exec';
-  document.getElementById('app').src = EXEC + location.search + location.hash;
+  var READY_MS = 25000, MAX_AUTO = 3, CALM_MS = 180000;
+  var frame = document.getElementById('app'), stuck = document.getElementById('stuck');
+  var watch = !/[?&]page=/.test(location.search); // the stock / receipt pages do not say 'ready'
+  var timer = null, tries = 0, lastAuto = 0;
+  function load() {
+    clearTimeout(timer);
+    stuck.hidden = true;
+    frame.src = EXEC + location.search + location.hash;
+    if (watch) timer = setTimeout(retry, READY_MS);
+  }
+  function retry() {
+    if (Date.now() - lastAuto > CALM_MS) tries = 0; // a reload long ago does not count against this one
+    if (tries >= MAX_AUTO) { clearTimeout(timer); stuck.hidden = false; return; }
+    tries++; lastAuto = Date.now();
+    load();
+  }
+  window.addEventListener('message', function (ev) {
+    var host = '';
+    try { host = new URL(ev.origin).hostname; } catch (e) { return; }
+    if (!/(^|\.)googleusercontent\.com$|^script\.google\.com$/.test(host)) return;
+    var d = ev.data;
+    if (!d || typeof d !== 'object') return;
+    if (d.valin === 'ready') clearTimeout(timer);
+    else if (d.valin === 'reload') retry();
+  });
+  stuck.querySelector('button').onclick = function () { tries = 0; lastAuto = 0; load(); };
+  load();
 </script>
 </body>
 </html>
