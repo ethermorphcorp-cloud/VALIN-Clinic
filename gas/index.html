@@ -599,7 +599,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
 <div id="receiptPreviewRoot"></div>
 <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
 <script>
-var LOGIN_IMAGE_URL = <?!= JSON.stringify(loginImageUrl || '') ?>;
+var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not inlined in the page
 (function () {
   'use strict';
 
@@ -1207,7 +1207,29 @@ var LOGIN_IMAGE_URL = <?!= JSON.stringify(loginImageUrl || '') ?>;
   /* ---------------------------------------------------------------- */
   /* Login                                                               */
   /* ---------------------------------------------------------------- */
+  /* The login image: the browser keeps the last one (localStorage, with its Drive file id) and shows it at once; the first
+   * time the login screen is drawn it asks the server (getLoginImage, no loading bar) whether the image changed. */
+  var loginImg = { id: '', asked: false };
+  try {
+    var savedLoginImg = JSON.parse(localStorage.getItem('valin_login_img') || 'null');
+    if (savedLoginImg && savedLoginImg.id && savedLoginImg.url) { loginImg.id = savedLoginImg.id; LOGIN_IMAGE_URL = savedLoginImg.url; }
+  } catch (e) { /* storage blocked — the server answer still sets it */ }
+  function refreshLoginImage() {
+    if (loginImg.asked || !window.google || !google.script || !google.script.run) return;
+    loginImg.asked = true;
+    google.script.run.withSuccessHandler(function (res) {
+      if (!res || !res.ok || res.data.id === loginImg.id) return; // unchanged (or the server could not tell: keep ours)
+      loginImg.id = res.data.id; LOGIN_IMAGE_URL = res.data.url || '';
+      try {
+        if (loginImg.id) localStorage.setItem('valin_login_img', JSON.stringify({ id: loginImg.id, url: LOGIN_IMAGE_URL }));
+        else localStorage.removeItem('valin_login_img');
+      } catch (e) { /* full / blocked — shown this time only */ }
+      if (state.screen === 'login') render();
+    }).withFailureHandler(function () { loginImg.asked = false; }).getLoginImage(loginImg.id);
+  }
+
   function loginTemplate() {
+    refreshLoginImage();
     var artStyle = LOGIN_IMAGE_URL
       ? 'background:#000 url(\'' + LOGIN_IMAGE_URL.replace(/'/g, '') + '\') center/cover no-repeat;display:flex;align-items:flex-end;justify-content:flex-start;padding:32px'
       : 'background:linear-gradient(160deg,var(--accent-soft),var(--green-soft));display:flex;align-items:center;justify-content:center';
@@ -3933,31 +3955,39 @@ var LOGIN_IMAGE_URL = <?!= JSON.stringify(loginImageUrl || '') ?>;
   }
 
   /**
-   * The record modal's buttons follow its step. บันทึก keeps the step; "บันทึกการรักษา" (done with the doctor)
-   * moves it to รอชำระเงิน; ชำระเงิน saves and opens the payment (paying makes it เสร็จสิ้น). Paid records just have บันทึก.
+   * The record modal's footer: บันทึก moves the record to the step picked in สถานะหลังบันทึก; the default เสร็จสิ้น saves at
+   * รอชำระเงิน and opens the ชำระเงิน window to record the payment method (paying makes it เสร็จสิ้น). Paid records just have บันทึก.
    */
   function recordFooter(d) {
     var st = visitStatusKey(d.visitStatus);
     var receipt = d.id && st !== 'with_doctor' ? '<button class="btn" data-action="issue-receipt" data-arg="' + esc(d.id) + '"><span class="ms">print</span> พิมพ์ใบเสร็จ</button>' : '';
+    // สถานะหลังบันทึก, default เสร็จสิ้น: that one saves at รอชำระเงิน and opens ชำระเงิน at once (only a payment makes a record เสร็จสิ้น).
+    if (st !== 'completed' && !state.draft.saveStatus) state.draft.saveStatus = 'completed';
+    var saveSteps = VISIT_FLOW.map(function (k) { return { value: k, label: VISIT_STATUS_LABEL[k] }; });
+    var statusPick = st === 'completed' ? '' :
+      '<label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--muted-2);white-space:nowrap">สถานะหลังบันทึก ' +
+        '<select data-bind="saveStatus" style="' + inputStyle + ';width:auto;min-width:140px">' +
+          saveSteps.map(function (o) { return '<option value="' + o.value + '"' + (o.value === state.draft.saveStatus ? ' selected' : '') + '>' + o.label + '</option>'; }).join('') +
+        '</select></label>';
     // The bar sticks to the bottom of the form, so the running ยอดรับชำระ and the save button are always in view while lines are added.
     return '<div class="modal-actions" style="justify-content:space-between">' +
       '<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap"><div class="modal-actions-total"><span>ยอดรับชำระ</span><b id="recFootTotal">' + money(previewShares(d).totalNet) + '</b></div>' + receipt + '</div>' +
       '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-left:auto">' +
+        statusPick +
         '<button class="btn" data-action="close-modal">ยกเลิก</button>' +
-        // With the doctor, adding the treatment IS the step to รอชำระเงิน; afterwards a save just keeps the step.
-        (st === 'with_doctor'
-          ? '<button class="btn btn-primary" data-action="save-record-complete"><span class="ms">task_alt</span> บันทึกการรักษา → รอชำระเงิน</button>'
-          : '<button class="btn' + (st === 'waiting_payment' ? '' : ' btn-primary') + '" data-action="save-modal">บันทึก</button>' +
-            (st === 'waiting_payment' ? '<button class="btn btn-primary" data-action="save-record-pay"><span class="ms">payments</span> บันทึกและชำระเงิน</button>' : '')) +
+        '<button class="btn btn-primary" data-action="save-modal"><span class="ms">task_alt</span> บันทึก</button>' +
       '</div>' +
     '</div>';
   }
 
-  /** complete: save and move to รอชำระเงิน. thenPay: open ชำระเงิน afterwards. */
-  function saveRecordModal(thenPay, complete) {
+  /** Saves and moves the record to the step picked in สถานะหลังบันทึก. thenPay (or เสร็จสิ้น picked): รอชำระเงิน, then open ชำระเงิน. */
+  function saveRecordModal(thenPay) {
     if (!state.draft.patientId) { toast('error', 'กรุณาเลือกคนไข้'); return; }
-    var payload = Object.assign({}, state.draft, { complete: !!complete });
+    var payload = Object.assign({}, state.draft);
     Object.keys(payload).forEach(function (k) { if (k.charAt(0) === '_') delete payload[k]; }); // client-only (_patientQuery, _deposits, ...)
+    if (payload.saveStatus === 'completed') thenPay = true; // เสร็จสิ้น comes from the payment, recorded in the ชำระเงิน window opened next
+    if (thenPay) payload.saveStatus = 'waiting_payment';
+    var complete = payload.saveStatus === 'waiting_payment';
     payload.canulaAmount = canulaTotal(state.draft);
     ['chargedMedItems', 'oralMedItems'].forEach(function (k) {
       payload[k] = (payload[k] || []).map(function (l) { var p = linePack(l); return Object.assign({}, l, { packSize: p.size, packUnit: p.unit, smallPrice: p.size > 1 && l.smallPrice != null ? l.smallPrice : '' }); });
@@ -6882,8 +6912,7 @@ var LOGIN_IMAGE_URL = <?!= JSON.stringify(loginImageUrl || '') ?>;
         break;
       case 'close-modal': case 'close-modal-bg': if (ev.target === el || action === 'close-modal') closeModal(); break;
       case 'save-modal': saveModal(); break;
-      case 'save-record-pay': saveRecordModal(true, true); break;
-      case 'save-record-complete': saveRecordModal(false, true); break;
+      case 'save-record-pay': saveRecordModal(true); break;
       case 'remove-withdraw-item': state.draft.withdrawItems.splice(Number(arg), 1); render(); break;
       case 'pay-record': payRecordAction(arg); break;
       case 'new-patient': newPatientModal(); break;

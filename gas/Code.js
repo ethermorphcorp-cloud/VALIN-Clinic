@@ -412,8 +412,8 @@ function doGet(e) {
   if (page === 'stock') {
     return renderStockPage_(e.parameter.t, e.parameter.q);
   }
+  // The login image is not in the page (most loads are by someone already logged in): the login screen asks getLoginImage.
   var tpl = HtmlService.createTemplateFromFile('index');
-  tpl.loginImageUrl = getLoginImageUrl_();
   return tpl.evaluate()
     .setTitle('VALIN CLINIC | ระบบบริหารคลินิก')
     .addMetaTag('viewport', 'width=device-width, initial-scale=1')
@@ -3623,12 +3623,15 @@ function saveRecord(token, record) {
         WithdrawJSON: JSON.stringify(withdrawItems)
       };
       applyDoctorShares_(obj, doctorShares); // DoctorID/DoctorName/shares/ClinicShare
-      if (isNew) {
-        // Made by hand: the customer is already with the doctor of its first หัตถการ/โปร line (if any).
-        var firstDoctor = doctorEntries.length ? doctorById[doctorEntries[0].doctorId] : null;
-        applyVisitStatus_(obj, 'with_doctor', record.date, false, firstDoctor ? { id: firstDoctor.DoctorID, name: firstDoctor.Name } : { id: '', name: '' });
-      }
-      if (record.complete && visitStatusOf_(obj) !== 'completed') applyVisitStatus_(obj, 'waiting_payment', todayStr_(), false);
+      // Made by hand: the customer is already with the doctor of its first หัตถการ/โปร line (if any).
+      var firstDoctor = doctorEntries.length ? doctorById[doctorEntries[0].doctorId] : null;
+      var firstDoctorRef = firstDoctor ? { id: firstDoctor.DoctorID, name: firstDoctor.Name } : null;
+      if (isNew) applyVisitStatus_(obj, 'with_doctor', record.date, false, firstDoctorRef || { id: '', name: '' });
+      // สถานะหลังบันทึก = the form's dropdown (saveStatus); an older client's complete means รอชำระเงิน. A paid record stays เสร็จสิ้น.
+      // พบแพทย์ without a doctor on the record takes the first หัตถการ/โปร line's doctor.
+      var saveStatus = record.saveStatus ? String(record.saveStatus) : (record.complete ? 'waiting_payment' : '');
+      if (saveStatus === 'with_doctor' && !obj.VisitDoctorID && !firstDoctorRef && visitStatusOf_(obj) !== 'with_doctor') throw ValidationError_('เลือก "พบแพทย์" ได้เมื่อมีรายการหัตถการ/โปรที่ระบุแพทย์ — หรือเปลี่ยนสถานะที่หน้าระหว่างดำเนินการ');
+      if (saveStatus && visitStatusOf_(obj) !== 'completed') applyVisitStatus_(obj, saveStatus, todayStr_(), false, saveStatus === 'with_doctor' && !obj.VisitDoctorID ? firstDoctorRef : null);
       obj.VisitStatus = visitStatusOf_(obj);
 
       // ยาฝาก + Stock before the record itself: both throw before writing
@@ -3841,7 +3844,7 @@ function buildReceiptData_(rid) {
   var settingsRows = getRows_(getSheet_(CONFIG.SHEETS.CLINIC_SETTINGS));
   var clinicInfo = {};
   settingsRows.forEach(function (row) { clinicInfo[row.Key] = row.Value; });
-  // Inline the logo as base64 for the same reason as getLoginImageUrl_ above
+  // Inline the logo as base64 for the same reason as getPhotoUrl / getLoginImage
   // (Receipt.html is rendered server-side via doGet, so this is the one
   // spot that can fetch the blob before the page is ever sent to a browser).
   clinicInfo.logoUrl = '';
@@ -5118,26 +5121,34 @@ function getPhotoUrl(token, fileId) {
 }
 
 /**
- * Server-side (unauthenticated) lookup used only by doGet() to inject the
- * login screen's custom image — the visitor has no session token yet at
- * that point, so this must NOT go through requireAuth_. Always fails soft
- * (returns '') so a bad/missing image or an un-setup project never breaks
- * the login page itself.
+ * The login screen's custom image, asked by the login screen itself — no session token (the visitor is not logged in yet;
+ * the image used to be inlined in every page). knownId: the Drive file the browser already keeps (localStorage); when it is
+ * still the one, only {id} comes back. The file id and the image (base64 data: URI, for the same reason as getPhotoUrl above)
+ * are kept in CacheService, so most calls touch neither the sheet nor Drive; setClinicImage_/removeClinicImage_ drop the id.
+ * A failure is ok:false — the browser then keeps what it has.
  */
-function getLoginImageUrl_() {
+var LOGIN_IMG_ID_KEY_ = 'LOGIN_IMG_ID';
+function getLoginImage(knownId) {
   try {
-    var rows = getRows_(getSheet_(CONFIG.SHEETS.CLINIC_SETTINGS));
-    var row = rows.filter(function (r) { return r.Key === 'loginImageFileId'; })[0];
-    if (!row || !row.Value) return '';
-    // Base64-inline for the same reason as getPhotoUrl() above — avoids
-    // depending on Drive link-sharing, which a Workspace domain policy can
-    // silently block. Also cheaper here: doGet() already has the blob in
-    // hand, so this avoids a second round-trip the client would otherwise
-    // need to make just to fetch the login background image.
-    var blob = DriveApp.getFileById(row.Value).getBlob();
-    return 'data:' + blob.getContentType() + ';base64,' + Utilities.base64Encode(blob.getBytes());
+    var cache = CacheService.getScriptCache();
+    var id = cache.get(LOGIN_IMG_ID_KEY_);
+    if (id === null) {
+      var row = getRows_(getSheet_(CONFIG.SHEETS.CLINIC_SETTINGS)).filter(function (r) { return r.Key === 'loginImageFileId'; })[0];
+      id = row && row.Value ? String(row.Value) : '';
+      cache.put(LOGIN_IMG_ID_KEY_, id, CONFIG.CACHE.LITE_TTL);
+    }
+    if (!id || id === knownId) return { ok: true, data: { id: id } };
+    var parts = cacheGetChunked_('LOGIN_IMG_' + id), url = parts ? parts.join('') : '';
+    if (!url) {
+      var blob = DriveApp.getFileById(id).getBlob();
+      url = 'data:' + blob.getContentType() + ';base64,' + Utilities.base64Encode(blob.getBytes());
+      var pieces = [];
+      for (var i = 0; i < url.length; i += 60000) pieces.push(url.slice(i, i + 60000)); // one piece per cache value (100KB cap)
+      cachePutChunked_('LOGIN_IMG_' + id, pieces, CONFIG.CACHE.LITE_TTL);
+    }
+    return { ok: true, data: { id: id, url: url } };
   } catch (e) {
-    return '';
+    return { ok: false, message: String(e && e.message || e) };
   }
 }
 
@@ -5166,6 +5177,7 @@ function setClinicImage_(token, key, fileId) {
   var blob = DriveApp.getFileById(fileId).getBlob();
   writeAudit_(session, 'UPDATE', 'ClinicSettings', key, fileId);
   invalidateMasterCache_();
+  CacheService.getScriptCache().remove(LOGIN_IMG_ID_KEY_); // getLoginImage reads the new file id
   return 'data:' + blob.getContentType() + ';base64,' + Utilities.base64Encode(blob.getBytes());
 }
 /** Admin-only: removes an image stored as a ClinicSettings key/value pair. */
@@ -5180,6 +5192,7 @@ function removeClinicImage_(token, key) {
   }
   writeAudit_(session, 'DELETE', 'ClinicSettings', key, '');
   invalidateMasterCache_();
+  CacheService.getScriptCache().remove(LOGIN_IMG_ID_KEY_);
 }
 
 /** Admin-only: sets (or replaces) the login screen's custom image, trashing the previous Drive file if any. */
