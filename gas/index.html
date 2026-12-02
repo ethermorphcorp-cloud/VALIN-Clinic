@@ -769,8 +769,13 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
   /* Google now and then stops answering (HTTP 500 DEADLINE_EXCEEDED after ~2 minutes), for the page or for a call. The
    * GitHub Pages wrapper (docs/index.html) reloads the app when told: 'ready' once running, 'reload' when a read has had no
    * answer for CALL_STUCK_MS and nothing would be lost (no form open, no save on its way) — else only a toast. Opened straight
-   * at /exec nobody listens, so a dialog asks for F5. Reads that can be slow by themselves (SLOW_READS) get SLOW_STUCK_MS. */
-  var CALL_STUCK_MS = 45000, SLOW_STUCK_MS = 90000, writesInFlight = 0, reloadAsked = false;
+   * at /exec nobody listens, so a dialog asks for F5. Reads that can be slow by themselves (SLOW_READS) get SLOW_STUCK_MS.
+   * Calls fired together fail together more often (executions log: "Failed 0 s", our code never ran), so at most READ_SLOTS
+   * reads run at once (saves never wait), and a read with no answer in CALL_RETRY_MS is sent once more (first answer wins). */
+  var CALL_STUCK_MS = 45000, SLOW_STUCK_MS = 90000, CALL_RETRY_MS = 20000, writesInFlight = 0, reloadAsked = false;
+  var READ_SLOTS = 3, readsRunning = 0, readQueue = [];
+  function readSlot(start) { if (readsRunning < READ_SLOTS) { readsRunning++; start(); } else readQueue.push(start); }
+  function readDone() { readsRunning--; var next = readQueue.shift(); if (next) { readsRunning++; next(); } }
   // getDashboardData is not one: 1–7.4 s in the live executions log, and it is the first screen (a hang there must recover).
   var SLOW_READS = { getDailySummaryDetail: 1, getOldDataPreview: 1, getClearDataPreview: 1, getBackupPreview: 1, listBackups: 1 };
   function tellHost(type) { try { window.top.postMessage({ valin: type }, '*'); } catch (e) { /* no host page */ } }
@@ -797,7 +802,6 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
     var opts = {};
     if (args.length && args[args.length - 1] && args[args.length - 1].__gsOpts) opts = args.pop();
     var write = isWriteFn(fnName), sig = null, key = null;
-    var stuckTimer = write ? null : setTimeout(callStuck, SLOW_READS[fnName] ? SLOW_STUCK_MS : CALL_STUCK_MS);
     if (write) writesInFlight++;
     if (write) {
       if (!NO_DEDUPE[fnName]) {
@@ -809,7 +813,7 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
       armedKey = null;
       if (key) busyStart(key);
     }
-    var settle = function () { clearTimeout(stuckTimer); if (write) writesInFlight--; if (sig) delete inflightWrites[sig]; if (key) busyEnd(key); };
+    var settle = function () { if (write) writesInFlight--; if (sig) delete inflightWrites[sig]; if (key) busyEnd(key); };
     setLoading(true, write, WRITE_LABELS[fnName]);
     return new Promise(function (resolve, reject) {
       if (!window.google || !window.google.script || !window.google.script.run) {
@@ -818,10 +822,29 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
         reject(new Error('google.script.run ไม่พร้อมใช้งาน (ต้องรันผ่าน Apps Script Web App)'));
         return;
       }
-      var runner = google.script.run
-        .withSuccessHandler(function (res) { setLoading(false, write); settle(); resolve(res); })
-        .withFailureHandler(function (err) { setLoading(false, write); settle(); reject(err); });
-      runner[fnName].apply(runner, args);
+      var done = false, pending = 0, timers = [];
+      var finish = function (ok, val) {
+        if (done) return;
+        done = true;
+        timers.forEach(clearTimeout);
+        setLoading(false, write); settle();
+        if (!write) readDone();
+        (ok ? resolve : reject)(val);
+      };
+      var send = function () {
+        pending++;
+        var runner = google.script.run
+          .withSuccessHandler(function (res) { pending--; finish(true, res); })
+          .withFailureHandler(function (err) { pending--; if (!pending) finish(false, err); }); // a resent read may still answer
+        runner[fnName].apply(runner, args);
+      };
+      if (write) { send(); return; } // a save goes at once and is never sent twice
+      readSlot(function () {
+        send();
+        var slow = SLOW_READS[fnName];
+        if (!slow) timers.push(setTimeout(function () { if (!done) send(); }, CALL_RETRY_MS));
+        timers.push(setTimeout(function () { if (!done) callStuck(); }, slow ? SLOW_STUCK_MS : CALL_STUCK_MS));
+      });
     }).then(function (res) {
       if (res && res.ok === false) {
         if (!opts.quiet) toast('error', res.message || 'เกิดข้อผิดพลาด');
