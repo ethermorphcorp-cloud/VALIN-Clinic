@@ -388,13 +388,12 @@ var CONFIG = {
     STOCK_LITE_KEY: 'STOCK_LITE_V5', // V5: entries also carry `qty` (พร้อมใช้, for the pickers); never cost; stored in chunks
     LITE_CHUNK_BYTES: 80000, // each CacheService value is capped at 100KB
     LITE_TTL: 21600,
-    // Round 19 item 4: getDashboardData's per-date-range result cache. Keyed
+    // Round 19 item 4: the dashboard's per-day totals (getDashboardDays). Keyed
     // by a version tag (DASH_VERSION_KEY, bumped by any write that could
     // change dashboard numbers — see bumpDashboardCacheVersion_) rather than
-    // invalidated by key removal, since the actual cache key also varies by
-    // date range and CacheService has no prefix/wildcard delete — bumping
-    // the version makes every previously-cached range unreachable at once.
-    DASH_KEY_PREFIX: 'DASH_V1_',
+    // invalidated by key removal: a bump makes the old entry unreachable (it
+    // expires by its TTL).
+    DASH_KEY_PREFIX: 'DASH_DAYS_',
     DASH_VERSION_KEY: 'DASH_VERSION_V1',
     DASH_TTL: 1800, // 30 min — safe because correctness comes from the version bump, not the TTL
     // The stamp of each cached list the browser keeps (master / patients / stock, see dataVersion_).
@@ -2564,6 +2563,13 @@ function canulaItemsOf_(r) {
   return Number(r.CanulaAmount) > 0 ? [{ name: '', qty: 1, amount: Number(r.CanulaAmount) }] : [];
 }
 
+/** When the record was last written, as text (the sheet may give the cell back as a date). The form sends it back with a
+ * save, so a copy that has gone out of date is refused (see saveRecord). */
+function recordVersion_(r) {
+  var v = r.UpdatedAt;
+  return v && typeof v.getTime === 'function' ? Utilities.formatDate(v, Session.getScriptTimeZone() || 'Asia/Bangkok', 'yyyy-MM-dd HH:mm:ss') : String(v || '');
+}
+
 function mapRecordOut_(r) {
   var useCanula = String(r.UseCanula) === 'TRUE' || r.UseCanula === true;
   var canulaAmount = Number(r.CanulaAmount) || 0;
@@ -2580,7 +2586,7 @@ function mapRecordOut_(r) {
   var collected = recordCollected_(r);
   var medicineSplit = splitMedicineLines_(r);
   return {
-    id: r.RID, date: dateStr_(r.Date), patientId: r.PatientID, patientName: r.PatientName, phone: r.Phone,
+    id: r.RID, version: recordVersion_(r), date: dateStr_(r.Date), patientId: r.PatientID, patientName: r.PatientName, phone: r.Phone,
     serviceCategory: r.ServiceCategory, detail: r.Detail, doctorId: r.DoctorID, doctorName: r.DoctorName,
     salesId: r.SalesID, salesName: r.SalesName, paymentMethod: r.PaymentMethod, payments: recordPayments_(r, collected),
     supplies: parseSupplies_(r.SuppliesJSON), useCanula: useCanula,
@@ -3009,7 +3015,7 @@ function computeDailySummaryDetail_(dateStr) {
     // Round 18 item 1: itemized per-promotion breakdown ("Pro A (x1)") for
     // the day panel/LINE push, grouped by promo name across all of today's
     // records — same "group + count" shape the dashboard's byPromotion
-    // aggregation (getDashboardData) already uses, just also tracking a
+    // aggregation (dashDays_) already uses, just also tracking a
     // per-name occurrence count here since the day panel wants "(xN)".
     if (promo > 0) {
       parseLineItems_(r.PromoJSON).forEach(function (line) {
@@ -3058,16 +3064,35 @@ function getDailySummaryDetail(token, dateStr) {
 function getRecord(token, id) {
   return safeCall_(function () {
     requireAuth_(token, 'staff');
-    var rows = getRows_(getSheet_(CONFIG.SHEETS.RECORDS));
-    var r = rows.filter(function (x) { return x.RID === id; })[0];
-    if (!r) throw ValidationError_('ไม่พบข้อมูลการรักษา');
-    var out = mapRecordOut_(r);
-    // Nickname isn't denormalized onto Records (only Name/Phone are) — look it
-    // up from Patients for display in the record modal/panel ("ชื่อเล่น").
-    var patient = getRows_(getSheet_(CONFIG.SHEETS.PATIENTS)).filter(function (p) { return p.ID === r.PatientID; })[0];
-    out.patientNickname = patient ? (patient.Nickname || '') : '';
-    out.hn = patient ? (patient.HN || '') : '';
+    var out = recordsForForm_([id])[0];
+    if (!out) throw ValidationError_('ไม่พบข้อมูลการรักษา');
     return { ok: true, data: out };
+  });
+}
+
+/** Several records as getRecord gives them, reading each sheet once: the จัดยา page fetches the ones it can open ahead of
+ * the click. Ids that no longer exist are left out. */
+function getRecords(token, ids) {
+  return safeCall_(function () {
+    requireAuth_(token, 'staff');
+    return { ok: true, data: recordsForForm_((Array.isArray(ids) ? ids : []).slice(0, 50)) };
+  });
+}
+
+function recordsForForm_(ids) {
+  var want = {};
+  ids.forEach(function (id) { want[id] = true; });
+  var rows = getRows_(getSheet_(CONFIG.SHEETS.RECORDS)).filter(function (r) { return want[r.RID]; });
+  if (!rows.length) return [];
+  // Nickname / HN aren't denormalized onto Records (only Name/Phone are) — looked up from Patients
+  // for the record modal/panel ("ชื่อเล่น").
+  var patientById = {};
+  getRows_(getSheet_(CONFIG.SHEETS.PATIENTS)).forEach(function (p) { patientById[p.ID] = p; });
+  return rows.map(function (r) {
+    var out = mapRecordOut_(r), p = patientById[r.PatientID];
+    out.patientNickname = p ? (p.Nickname || '') : '';
+    out.hn = p ? (p.HN || '') : '';
+    return out;
   });
 }
 
@@ -3644,6 +3669,9 @@ function saveRecord(token, record) {
         var existingRows = getRows_(sheet);
         var existing = existingRows.filter(function (r) { return r.RID === record.id; })[0];
         if (!existing) throw ValidationError_('ไม่พบข้อมูลการรักษาที่จะแก้ไข');
+        // The form was filled from an older copy (held in the browser, or another device saved meanwhile): saving it
+        // would put the old values back. A page from before `version` existed sends none.
+        if (record.version && record.version !== recordVersion_(existing)) throw ValidationError_('บันทึกนี้ถูกแก้ไขไปแล้วหลังจากที่เปิดฟอร์ม — กรุณาปิดแล้วเปิดใหม่ แล้วแก้อีกครั้ง');
         // Editing a record keeps the sales % it was saved with; only picking a
         // different sales person takes that person's current rate.
         if (sales && existing.SalesID === sales.SalesID && existing.SalesCommissionPct !== '' && existing.SalesCommissionPct != null) {
@@ -4985,7 +5013,6 @@ function deleteOrder(token, id) {
    records exist, so the three always sum to total revenue.
    ====================================================================== */
 
-function monthKey_(dateStr) { return String(dateStr).substring(0, 7); } // yyyy-MM
 
 // Round 19 item 4: see the CONFIG.CACHE.DASH_* comment above — a simple
 // incrementing counter, read/bumped through CacheService like every other
@@ -5002,231 +5029,67 @@ function bumpDashboardCacheVersion_() {
   cache.put(CONFIG.CACHE.DASH_VERSION_KEY, String(v), CONFIG.CACHE.MASTER_DATA_TTL);
 }
 
-/** yyyy-MM-dd moved by n days (calendar arithmetic, no time zone). */
-function shiftDateStr_(d, n) {
-  var p = String(d).split('-'), t = new Date(Date.UTC(Number(p[0]), Number(p[1]) - 1, Number(p[2]) + n));
-  return t.getUTCFullYear() + '-' + ('0' + (t.getUTCMonth() + 1)).slice(-2) + '-' + ('0' + t.getUTCDate()).slice(-2);
-}
-/** Days from a to b, both counted (a ≤ b). */
-function daysBetween_(a, b) {
-  var p = String(a).split('-'), q = String(b).split('-');
-  return Math.round((Date.UTC(q[0], q[1] - 1, q[2]) - Date.UTC(p[0], p[1] - 1, p[2])) / 86400000) + 1;
-}
 /**
- * The dashboard's totals for one period. รายได้ = collected from customers (หัตถการ / โปร / Canula / อื่นๆ, paid records) + collected
- * from the sales people (รายงานรายเซลล์); รายจ่าย = ค่าใช้จ่าย + จัดซื้อ + ส่วนแบ่งแพทย์ + ส่วนแบ่งเซลล์. Days moved to a backup file
- * (see backupData) still count, from the DailySummary sheet. Also hands back the period's rows for the breakdowns.
+ * Everything the dashboard shows, as totals per day; the browser adds up whatever range is picked (dashCompute in
+ * index.html), so changing the range asks the server nothing. One entry per date that has anything: {d, cr (collected from
+ * customers, paid records), proc, promo, canula, drug, si (collected from the sales people: รายงานรายเซลล์), ds / ss
+ * (ส่วนแบ่งแพทย์ / เซลล์), ord (received purchase orders), cases (paid records), pat: [PatientID], exp / doc / sal / prm /
+ * pay: {name: amount}}; zero numbers are left out. Days moved to a backup file (see backupData) come from DailySummary.
  */
-function dashTotals_(from, to, src) {
-  var inRange = function (d) { return d >= from && d <= to; };
-  var arch = archiveSummary_(from, to, src.archiveRows);
-  var periodRecords = src.paidRecords.filter(function (r) { return inRange(dateStr_(r.Date)); });
-  var periodExpenses = src.allExpenses.filter(function (r) { return inRange(dateStr_(r.Date)); });
-  var periodOrders = src.allOrders.filter(function (r) { return inRange(dateStr_(r.Date)); });
-  var customerRevenue = periodRecords.reduce(function (s, r) { return s + recordCollected_(r); }, 0) + arch.m.customerRevenue;
-  var salesIncome = src.salesRows.reduce(function (s, o) { return s + (inRange(o.date) ? o.rateAmount : 0); }, 0) + arch.m.salesIncome;
-  var totalRevenue = round2_(customerRevenue + salesIncome);
-  var expenseFromExpenses = periodExpenses.reduce(function (s, r) { return s + (Number(r.Amount) || 0); }, 0) + arch.expenseTotal;
-  var expenseFromOrders = periodOrders.reduce(function (s, r) { return s + (Number(r.TotalAmount) || 0); }, 0) + arch.m.orders;
-  var totalDoctorShare = periodRecords.reduce(function (s, r) { return s + (Number(r.DoctorShare) || 0); }, 0) + arch.m.doctorShareTotal;
-  var salesShareTotal = periodRecords.reduce(function (s, r) { return s + (Number(r.SalesShare) || 0); }, 0) + arch.m.salesShareTotal;
-  var totalExpense = round2_(expenseFromExpenses + expenseFromOrders + totalDoctorShare + salesShareTotal);
-  var profit = round2_(totalRevenue - totalExpense);
-  var patients = {};
-  periodRecords.forEach(function (r) { patients[r.PatientID] = true; });
-  Object.keys(arch.patients).forEach(function (id) { patients[id] = true; });
-  var customerCount = Object.keys(patients).length;
-  return {
-    arch: arch, periodRecords: periodRecords, periodExpenses: periodExpenses,
-    customerRevenue: customerRevenue, salesIncome: salesIncome, totalRevenue: totalRevenue, expenseFromOrders: expenseFromOrders,
-    totalDoctorShare: totalDoctorShare, salesShareTotal: salesShareTotal, totalExpense: totalExpense, profit: profit,
-    profitPct: totalRevenue > 0 ? (profit / totalRevenue) * 100 : 0, customerCount: customerCount,
-    avgPerPatient: customerCount ? round2_(customerRevenue / customerCount) : 0 // what one patient paid on average in the period
-  };
-}
-/**
- * รายได้ / รายจ่าย / กำไร / เคส through the period: one row per day, or per month past 62 days — {unit, rows: [{key, revenue, expense,
- * profit, cases}]}, every day / month of the period listed (0 when nothing happened). เคส = paid treatment records (a backed-up day: its
- * patients).
- */
-function dashSeries_(from, to, src) {
-  var byMonth = daysBetween_(from, to) > 62, keyOf = function (d) { return byMonth ? d.substring(0, 7) : d; };
-  var rows = [], at = {};
-  for (var d = from; d <= to; d = shiftDateStr_(d, 1)) {
-    var k = keyOf(d);
-    if (!at[k]) { at[k] = { key: k, revenue: 0, expense: 0, profit: 0, cases: 0 }; rows.push(at[k]); }
-    if (rows.length > 400) break; // a very long range: by month, so this never hits
-  }
-  var add = function (d, field, amount) { var o = d >= from && d <= to ? at[keyOf(d)] : null; if (o) o[field] += amount; };
-  src.paidRecords.forEach(function (r) {
-    var d = dateStr_(r.Date);
-    add(d, 'revenue', recordCollected_(r));
-    add(d, 'expense', (Number(r.DoctorShare) || 0) + (Number(r.SalesShare) || 0));
+function dashDays_() {
+  var days = {};
+  var day = function (d) { return days[d] || (days[d] = { d: d }); };
+  var add = function (d, field, amount) { if (d && amount) { var o = day(d); o[field] = (o[field] || 0) + amount; } };
+  var addKey = function (d, field, key, amount) { if (!d) return; var o = day(d), m = o[field] || (o[field] = {}); m[key] = (m[key] || 0) + amount; };
+  var patient = function (d, id) { if (!d) return; var o = day(d), a = o.pat || (o.pat = []); if (a.indexOf(id) < 0) a.push(id); };
+
+  var allRecords = getRows_(getSheet_(CONFIG.SHEETS.RECORDS));
+  allRecords.forEach(function (r) {
+    if (r.Status !== 'paid') return;
+    var d = dateStr_(r.Date), collected = recordCollected_(r);
     add(d, 'cases', 1);
+    add(d, 'cr', collected);
+    add(d, 'proc', Number(r.Amount) || 0);
+    add(d, 'promo', Number(r.PromoAmount) || 0);
+    add(d, 'canula', isTrue_(r.UseCanula) ? (Number(r.CanulaAmount) || 0) : 0);
+    add(d, 'drug', (Number(r.MedicineAmount) || 0) + (Number(r.OralMedAmount) || 0));
+    add(d, 'ds', Number(r.DoctorShare) || 0);
+    add(d, 'ss', Number(r.SalesShare) || 0);
+    patient(d, String(r.PatientID));
+    recordDoctorShares_(r).forEach(function (x) { addKey(d, 'doc', x.name, Number(x.share) || 0); });
+    if (r.SalesID) addKey(d, 'sal', r.SalesName, Number(r.SalesShare) || 0);
+    parseLineItems_(r.PromoJSON).forEach(function (p) { addKey(d, 'prm', p.name || 'ไม่ระบุ', Number(p.amount) || 0); });
+    var parts = recordPayments_(r, collected); // a split bill counts each part
+    if (!parts.length) parts = [{ method: 'ไม่ระบุ', amount: collected }];
+    parts.forEach(function (p) { if (p.amount > 0) addKey(d, 'pay', p.method, p.amount); });
   });
-  src.salesRows.forEach(function (o) { add(o.date, 'revenue', o.rateAmount); });
-  src.allExpenses.forEach(function (r) { add(dateStr_(r.Date), 'expense', Number(r.Amount) || 0); });
-  src.allOrders.forEach(function (r) { add(dateStr_(r.Date), 'expense', Number(r.TotalAmount) || 0); });
-  src.archiveRows.forEach(function (r) {
-    var d = dateStr_(r.Date), amt = Number(r.Amount) || 0;
-    if (r.Metric === 'customerRevenue' || r.Metric === 'salesIncome') add(d, 'revenue', amt);
-    else if (r.Metric === 'expense' || r.Metric === 'orders' || r.Metric === 'doctorShareTotal' || r.Metric === 'salesShareTotal') add(d, 'expense', amt);
-    else if (r.Metric === 'patient') add(d, 'cases', 1);
+  // the Records rows already read (one read of the widest sheet, not two)
+  salesReportRows_(function () { return true; }, { withdrawals: getRows_(getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS)), records: allRecords })
+    .forEach(function (o) { add(o.date, 'si', o.rateAmount); });
+  getRows_(getSheet_(CONFIG.SHEETS.EXPENSES)).forEach(function (r) { addKey(dateStr_(r.Date), 'exp', r.Category, Number(r.Amount) || 0); });
+  getRows_(getSheet_(CONFIG.SHEETS.ORDERS)).forEach(function (r) { if (orderStatusOf_(r) === 'received') add(dateStr_(r.Date), 'ord', Number(r.TotalAmount) || 0); }); // a PO waiting to be checked is not spent yet
+
+  var archived = { customerRevenue: 'cr', proc: 'proc', promo: 'promo', canula: 'canula', drug: 'drug', salesIncome: 'si', doctorShareTotal: 'ds', salesShareTotal: 'ss', orders: 'ord' };
+  var archivedKeys = { doctorShare: 'doc', salesShare: 'sal', promoLine: 'prm', expense: 'exp' };
+  getRows_(getSheet_(CONFIG.SHEETS.DAILY_SUMMARY)).forEach(function (r) {
+    var d = dateStr_(r.Date), amt = Number(r.Amount) || 0, key = String(r.Key || '');
+    if (archived[r.Metric]) add(d, archived[r.Metric], amt);
+    else if (archivedKeys[r.Metric]) addKey(d, archivedKeys[r.Metric], key, amt);
+    else if (r.Metric === 'patient') { patient(d, key); add(d, 'cases', 1); } // a backed-up day's เคส = its patients
   });
-  rows.forEach(function (o) { o.revenue = round2_(o.revenue); o.expense = round2_(o.expense); o.profit = round2_(o.revenue - o.expense); });
-  return { unit: byMonth ? 'month' : 'day', rows: rows };
-}
-/** Money collected from customers by payment method (a split bill counts each part); records with no method: ไม่ระบุ. */
-function dashPaymentMix_(records) {
-  var out = {};
-  records.forEach(function (r) {
-    var c = recordCollected_(r), parts = recordPayments_(r, c);
-    if (!parts.length) parts = [{ method: 'ไม่ระบุ', amount: c }];
-    parts.forEach(function (p) { if (p.amount > 0) out[p.method] = round2_((out[p.method] || 0) + p.amount); });
-  });
-  return out;
+  return Object.keys(days).sort().map(function (d) { return days[d]; });
 }
 
-function getDashboardData(token, opts) {
+function getDashboardDays(token) {
   return safeCall_(function () {
     requireAuth_(token, 'admin'); // the screen is admin-only (profit, shares)
-    opts = opts || {};
-    var dateFrom = opts.dateFrom || (todayStr_().substring(0, 8) + '01'); // default: this month
-    var dateTo = opts.dateTo || todayStr_();
-
-    // Round 19 item 4: getDashboardData used to do 3 full-sheet reads
-    // (Records/Expenses/Orders) plus ~8 aggregation passes on EVERY call,
-    // including repeat loads of the exact same date range (e.g. switching
-    // pages and back, or two staff viewing the dashboard around the same
-    // time) — the most expensive unpaginated read in the app, and the one
-    // most likely to be felt as "slow" once Records passes 5000+ rows.
-    // Cached per date range; see dashboardCacheVersion_ above for why this
-    // is safe to serve for up to DASH_TTL without going stale after a
-    // relevant write.
-    var cache = CacheService.getScriptCache();
-    var cacheKey = CONFIG.CACHE.DASH_KEY_PREFIX + dashboardCacheVersion_() + '_' + dateFrom + '_' + dateTo;
-    var cachedData = cache.get(cacheKey);
-    if (cachedData) return { ok: true, data: JSON.parse(cachedData) };
-
-    var allRecords = getRows_(getSheet_(CONFIG.SHEETS.RECORDS));
-    var paidRecords = allRecords.filter(function (r) { return r.Status === 'paid'; });
-    var allExpenses = getRows_(getSheet_(CONFIG.SHEETS.EXPENSES));
-    var allOrders = getRows_(getSheet_(CONFIG.SHEETS.ORDERS)).filter(function (o) { return orderStatusOf_(o) === 'received'; }); // a PO waiting to be checked is not spent yet
-    // the Records rows already read (one read of the widest sheet, not two)
-    var salesRows = salesReportRows_(function () { return true; }, { withdrawals: getRows_(getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS)), records: allRecords });
-    var archiveRows = getRows_(getSheet_(CONFIG.SHEETS.DAILY_SUMMARY));
-    var src = { paidRecords: paidRecords, allExpenses: allExpenses, allOrders: allOrders, salesRows: salesRows, archiveRows: archiveRows };
-    var recordTotalCollected_ = recordCollected_;
-
-    var cur = dashTotals_(dateFrom, dateTo, src);
-    var arch = cur.arch, periodRecords = cur.periodRecords, periodExpenses = cur.periodExpenses;
-    var customerRevenue = cur.customerRevenue, salesIncome = cur.salesIncome, totalRevenue = cur.totalRevenue;
-    var expenseFromOrders = cur.expenseFromOrders, totalDoctorShare = cur.totalDoctorShare, salesShareTotal = cur.salesShareTotal;
-    var totalExpense = cur.totalExpense, profit = cur.profit, profitPct = cur.profitPct, customerCount = cur.customerCount;
-    // The same totals for the period of the same length right before, for the ▲/▼ on each card.
-    var prevTo = shiftDateStr_(dateFrom, -1), prevFrom = shiftDateStr_(prevTo, -(daysBetween_(dateFrom, dateTo) - 1));
-    var prev = dashTotals_(prevFrom, prevTo, src);
-
-    // --- Monthly trend (last 12 calendar months ending this month), independent of the period filter ---
-    var months = [];
-    var now = new Date();
-    for (var i = 11; i >= 0; i--) {
-      var d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      months.push(Utilities.formatDate(d, Session.getScriptTimeZone() || 'Asia/Bangkok', 'yyyy-MM'));
+    var key = CONFIG.CACHE.DASH_KEY_PREFIX + dashboardCacheVersion_();
+    var days = cacheGetChunked_(key);
+    if (!days) {
+      days = dashDays_();
+      cachePutChunked_(key, days, CONFIG.CACHE.DASH_TTL);
     }
-    var monthlyRevenue = {}, monthlyExpense = {};
-    months.forEach(function (m) { monthlyRevenue[m] = 0; monthlyExpense[m] = 0; });
-    paidRecords.forEach(function (r) { var m = monthKey_(dateStr_(r.Date)); if (monthlyRevenue[m] !== undefined) monthlyRevenue[m] += recordTotalCollected_(r); });
-    salesRows.forEach(function (o) { var m = monthKey_(o.date); if (monthlyRevenue[m] !== undefined) monthlyRevenue[m] += o.rateAmount; });
-    paidRecords.forEach(function (r) { var m = monthKey_(dateStr_(r.Date)); if (monthlyExpense[m] !== undefined) monthlyExpense[m] += (Number(r.DoctorShare) || 0) + (Number(r.SalesShare) || 0); });
-    allExpenses.forEach(function (r) { var m = monthKey_(dateStr_(r.Date)); if (monthlyExpense[m] !== undefined) monthlyExpense[m] += Number(r.Amount) || 0; });
-    allOrders.forEach(function (r) { var m = monthKey_(dateStr_(r.Date)); if (monthlyExpense[m] !== undefined) monthlyExpense[m] += Number(r.TotalAmount) || 0; });
-    var archMonthly = archiveMonthly_(archiveRows);
-    var monthlyTrend = months.map(function (m) {
-      var rev = monthlyRevenue[m] + ((archMonthly[m] || {}).revenue || 0), exp = monthlyExpense[m] + ((archMonthly[m] || {}).expense || 0);
-      // Round 15 item 8.2: "profit" (บาท) is new, additive — the trend chart
-      // now plots the profit LINE against the same money axis as the
-      // revenue/expense BARS instead of a separate %-based right axis, so it
-      // needs the raw money amount, not just profitPct.
-      return { month: m, revenue: rev, expense: exp, profit: rev - exp, profitPct: rev > 0 ? ((rev - exp) / rev) * 100 : 0 };
-    });
-
-    // --- Revenue by type: what the clinic collects from customers
-    // (หัตถการ / โปรโมชัน / Canula / อื่นๆ) and from the sales people — the
-    // slices add up to รายได้รวม (อื่นๆ is the remainder, so they always do). ---
-    var procRevenue = periodRecords.reduce(function (s, r) { return s + (Number(r.Amount) || 0); }, 0) + arch.m.proc;
-    var promoRevenue = periodRecords.reduce(function (s, r) { return s + (Number(r.PromoAmount) || 0); }, 0) + arch.m.promo;
-    var canulaRevenue = periodRecords.reduce(function (s, r) { return s + (isTrue_(r.UseCanula) ? (Number(r.CanulaAmount) || 0) : 0); }, 0) + arch.m.canula;
-    var drugRevenue = periodRecords.reduce(function (s, r) { return s + (Number(r.MedicineAmount) || 0) + (Number(r.OralMedAmount) || 0); }, 0) + arch.m.drug;
-    var byRevenueType = {
-      'ค่าหัตถการ': procRevenue,
-      'โปรโมชัน': promoRevenue,
-      'Canula': canulaRevenue,
-      'ค่ายา (ซื้อเพิ่ม/ยาทาน)': round2_(drugRevenue),
-      'รายการอื่นๆ': round2_(customerRevenue - procRevenue - promoRevenue - canulaRevenue - drugRevenue),
-      'รายได้จากเซลล์ (ยา)': round2_(salesIncome)
-    };
-    Object.keys(byRevenueType).forEach(function (k) { if (!(byRevenueType[k] > 0)) delete byRevenueType[k]; });
-
-    // --- Revenue by doctor (their actual commission share, not the full record amount) ---
-    var byDoctor = {};
-    periodRecords.forEach(function (r) { recordDoctorShares_(r).forEach(function (d) { byDoctor[d.name] = (byDoctor[d.name] || 0) + (Number(d.share) || 0); }); });
-    Object.keys(arch.doctor).forEach(function (k) { byDoctor[k] = (byDoctor[k] || 0) + arch.doctor[k]; });
-
-    // --- Revenue by sales (their actual commission share) ---
-    var bySales = {};
-    periodRecords.filter(function (r) { return r.SalesID; }).forEach(function (r) { bySales[r.SalesName] = (bySales[r.SalesName] || 0) + (Number(r.SalesShare) || 0); });
-    Object.keys(arch.sales).forEach(function (k) { bySales[k] = (bySales[k] || 0) + arch.sales[k]; });
-
-    // --- Expense by category (Expenses sheet categories + a single lump "จัดซื้อ" bucket for Orders) ---
-    var byExpenseCat = {};
-    periodExpenses.forEach(function (r) { byExpenseCat[r.Category] = (byExpenseCat[r.Category] || 0) + (Number(r.Amount) || 0); });
-    Object.keys(arch.expense).forEach(function (k) { byExpenseCat[k] = (byExpenseCat[k] || 0) + arch.expense[k]; });
-    if (expenseFromOrders > 0) byExpenseCat['จัดซื้อ'] = (byExpenseCat['จัดซื้อ'] || 0) + expenseFromOrders;
-    if (totalDoctorShare > 0) byExpenseCat['ส่วนแบ่งแพทย์'] = (byExpenseCat['ส่วนแบ่งแพทย์'] || 0) + totalDoctorShare;
-    if (salesShareTotal > 0) byExpenseCat['ส่วนแบ่งเซลล์'] = (byExpenseCat['ส่วนแบ่งเซลล์'] || 0) + salesShareTotal;
-
-    // --- Revenue by promotion (Round 16 item 5) — each รายการโปร line's own
-    // `amount`, summed by promotion name across the period's paid records.
-    // PromoJSON is only ever non-empty when a record actually used a promo
-    // (see saveRecord's usePromo gate), so no extra UsePromo check is needed
-    // here — same pattern as the existing byDoctor/bySales aggregations. ---
-    var byPromotion = {};
-    periodRecords.forEach(function (r) {
-      parseLineItems_(r.PromoJSON).forEach(function (p) {
-        var name = p.name || 'ไม่ระบุ';
-        byPromotion[name] = (byPromotion[name] || 0) + (Number(p.amount) || 0);
-      });
-    });
-
-    Object.keys(arch.promo).forEach(function (k) { byPromotion[k] = (byPromotion[k] || 0) + arch.promo[k]; });
-
-    function toChartArray(map) {
-      return Object.keys(map).map(function (k) { return { label: k, value: map[k] }; }).sort(function (a, b) { return b.value - a.value; });
-    }
-
-    var result = {
-      period: { from: dateFrom, to: dateTo },
-      stats: {
-        totalRevenue: totalRevenue, totalExpense: totalExpense, profit: profit, profitPct: profitPct,
-        customerCount: customerCount,
-        customerRevenue: round2_(customerRevenue), salesIncome: round2_(salesIncome), // the two parts of totalRevenue
-        doctorShare: round2_(totalDoctorShare), salesShare: round2_(salesShareTotal),  // expenses, with ค่าใช้จ่าย + จัดซื้อ
-        avgPerPatient: cur.avgPerPatient
-      },
-      prevPeriod: { from: prevFrom, to: prevTo },
-      prevStats: { totalRevenue: prev.totalRevenue, totalExpense: prev.totalExpense, profit: prev.profit, profitPct: prev.profitPct, customerCount: prev.customerCount, avgPerPatient: prev.avgPerPatient },
-      series: dashSeries_(dateFrom, dateTo, src),
-      paymentMix: toChartArray(dashPaymentMix_(periodRecords)),
-      monthlyTrend: monthlyTrend,
-      revenueByType: toChartArray(byRevenueType),
-      doctorRevenue: toChartArray(byDoctor),
-      salesRevenue: toChartArray(bySales),
-      expenseByCategory: toChartArray(byExpenseCat),
-      promoRevenue: toChartArray(byPromotion)
-    };
-    try { cache.put(cacheKey, JSON.stringify(result), CONFIG.CACHE.DASH_TTL); } catch (e) { /* too large for cache (very wide monthlyTrend/chart data) — still return live data */ }
-    return { ok: true, data: result };
+    return { ok: true, data: { days: days } };
   });
 }
 
@@ -7444,38 +7307,6 @@ function listBackups(token) {
     rows.sort(function (a, b) { return b.createdAt.localeCompare(a.createdAt); });
     return { ok: true, data: rows };
   });
-}
-
-/** The days moved to backups, summed for the dashboard: {m:{metric:total}, doctor, sales, promo, expense:{category:amount}, expenseTotal, patients:{id:true}}. */
-function archiveSummary_(dateFrom, dateTo, rows) {
-  var out = { m: { customerRevenue: 0, proc: 0, promo: 0, canula: 0, drug: 0, salesIncome: 0, doctorShareTotal: 0, salesShareTotal: 0, orders: 0 },
-    doctor: {}, sales: {}, promo: {}, expense: {}, expenseTotal: 0, patients: {} };
-  (rows || getRows_(getSheet_(CONFIG.SHEETS.DAILY_SUMMARY))).forEach(function (r) {
-    var d = dateStr_(r.Date);
-    if (d < dateFrom || d > dateTo) return;
-    var amt = Number(r.Amount) || 0, key = String(r.Key || '');
-    switch (r.Metric) {
-      case 'doctorShare': out.doctor[key] = (out.doctor[key] || 0) + amt; break;
-      case 'salesShare': out.sales[key] = (out.sales[key] || 0) + amt; break;
-      case 'promoLine': out.promo[key] = (out.promo[key] || 0) + amt; break;
-      case 'expense': out.expense[key] = (out.expense[key] || 0) + amt; out.expenseTotal += amt; break;
-      case 'patient': out.patients[key] = true; break;
-      default: if (out.m[r.Metric] !== undefined) out.m[r.Metric] += amt;
-    }
-  });
-  return out;
-}
-
-/** Archived revenue / expense per month {yyyy-MM: {revenue, expense}} for the dashboard's monthly trend. */
-function archiveMonthly_(rows) { // rows: the DailySummary rows when already read
-  var out = {};
-  (rows || getRows_(getSheet_(CONFIG.SHEETS.DAILY_SUMMARY))).forEach(function (r) {
-    var m = monthKey_(dateStr_(r.Date)), amt = Number(r.Amount) || 0;
-    var o = out[m] || (out[m] = { revenue: 0, expense: 0 });
-    if (r.Metric === 'customerRevenue' || r.Metric === 'salesIncome') o.revenue += amt;
-    else if (r.Metric === 'expense' || r.Metric === 'orders' || r.Metric === 'doctorShareTotal' || r.Metric === 'salesShareTotal') o.expense += amt;
-  });
-  return out;
 }
 
 /** DailySummary rows (objects) for what the plan moves — only paid records count as revenue, like the dashboard. */

@@ -664,12 +664,12 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
   /* ---------------------------------------------------------------- */
   var pendingCalls = 0, pendingBlocking = 0;
   var loadingBar = document.getElementById('gsLoadingBar'), topBar = document.getElementById('gsTopBar'), loadingLbl = document.getElementById('gsLoadingLbl');
-  /** Every server call moves the thin line on top; only a save (blocking) also dims the page with a "กำลังบันทึก..." label —
-   *  reading never blocks, the screen shows skeletons or the previous data meanwhile. */
+  /** Every server call moves the thin line on top; a save (blocking) also dims the page with a spinner and a label, as does a
+   *  read that opens a form (opts.block = the label) — other reads never block, the screen shows skeletons or the previous data. */
   function setLoading(on, blocking, label) {
     pendingCalls = Math.max(0, pendingCalls + (on ? 1 : -1));
     if (blocking) pendingBlocking = Math.max(0, pendingBlocking + (on ? 1 : -1));
-    if (on && blocking && label) loadingLbl.textContent = label;
+    if (on && blocking) loadingLbl.textContent = label || 'กำลังบันทึก...';
     loadingBar.classList.toggle('on', pendingBlocking > 0);
     topBar.classList.toggle('on', pendingCalls > 0);
   }
@@ -783,7 +783,7 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
   var READ_SLOTS = 3, readsRunning = 0, readQueue = [];
   function readSlot(start) { if (readsRunning < READ_SLOTS) { readsRunning++; start(); } else readQueue.push(start); }
   function readDone() { readsRunning--; var next = readQueue.shift(); if (next) { readsRunning++; next(); } }
-  // getDashboardData is not one: 1–7.4 s in the live executions log, and it is the first screen (a hang there must recover).
+  // getDashboardDays is not one: it is the first screen (a hang there must recover).
   var SLOW_READS = { getDailySummaryDetail: 1, getOldDataPreview: 1, getClearDataPreview: 1, getBackupPreview: 1, listBackups: 1 };
   function tellHost(type) { try { window.top.postMessage({ valin: type }, '*'); } catch (e) { /* no host page */ } }
   function reloadApp(why) {
@@ -820,12 +820,14 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
       armedKey = null;
       if (key) busyStart(key);
     }
-    var settle = function () { if (write) writesInFlight--; if (sig) delete inflightWrites[sig]; if (key) busyEnd(key); };
-    setLoading(true, write, WRITE_LABELS[fnName]);
+    var blocking = write || !!opts.block;
+    // once a save of ours is answered — saved, refused or lost — whatever was cached may be out of date
+    var settle = function () { if (write) { writesInFlight--; swrClear(); } if (sig) delete inflightWrites[sig]; if (key) busyEnd(key); };
+    setLoading(true, blocking, opts.block || WRITE_LABELS[fnName]);
     return new Promise(function (resolve, reject) {
       if (!window.google || !window.google.script || !window.google.script.run) {
         // Local dev / preview fallback so this file can be opened outside GAS for a quick visual check.
-        setLoading(false, write); settle();
+        setLoading(false, blocking); settle();
         reject(new Error('google.script.run ไม่พร้อมใช้งาน (ต้องรันผ่าน Apps Script Web App)'));
         return;
       }
@@ -834,7 +836,7 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
         if (done) return;
         done = true;
         timers.forEach(clearTimeout);
-        setLoading(false, write); settle();
+        setLoading(false, blocking); settle();
         if (!write) readDone();
         (ok ? resolve : reject)(val);
       };
@@ -854,6 +856,7 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
       readSlot(function () {
         send();
         var slow = SLOW_READS[fnName];
+        if (opts.background) return; // nobody is waiting for it: not resent, and no reload if Google never answers
         if (!slow) timers.push(setTimeout(function () { if (!done) send(); }, CALL_RETRY_MS));
         timers.push(setTimeout(function () { if (!done) callStuck(); }, slow ? SLOW_STUCK_MS : CALL_STUCK_MS));
       });
@@ -862,7 +865,6 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
         if (!opts.quiet) toast('error', res.message || 'เกิดข้อผิดพลาด');
         var e = new Error(res.message || 'เกิดข้อผิดพลาด'); e.serverResult = res; throw e;
       }
-      if (write) swrClear(); // our own save: whatever was cached may be out of date
       return res;
     }, function (err) {
       if (!opts.quiet) toast('error', (err && err.message) || 'การเชื่อมต่อผิดพลาด');
@@ -875,10 +877,10 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
    * The last answer for each list (stock / records / withdrawals / expenses / purchases, per page + filter) is kept in memory:
    * coming back to it shows that straight away while the loader fetches the fresh one behind it. Memory only — never
    * localStorage, the lists carry patient data — dropped by any save of ours (call), and on logout. */
-  var swrStore = {};
+  var swrStore = {}, swrGen = 0; // swrGen: an answer asked for before a clear is not put back (see prefetchRecords)
   function swrGet(key) { return swrStore[key] || null; }
   function swrPut(key, data) { swrStore[key] = data; }
-  function swrClear() { swrStore = {}; }
+  function swrClear() { swrStore = {}; swrGen++; }
 
   /* ---------------------------------------------------------------- */
   /* Session                                                             */
@@ -938,7 +940,7 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
     dataV: { master: '', patients: '', stock: '' },
     pendingWd: null, // a จัดยา held up to a minute so its บันทึกการรักษา can go with it (holdWithdrawal)
     modal: null, draft: null, portal: null,
-    dash: { data: null, from: (todayStr()).slice(0, 8) + '01', to: todayStr(), sort: { col: 'key', dir: 'desc' } },
+    dash: { data: null, days: null, from: (todayStr()).slice(0, 8) + '01', to: todayStr(), sort: { col: 'key', dir: 'desc' } },
     // Round 15 item 4: "searchSuggest"/"orderSearchSuggest" hold the current
     // suggest-dropdown items for each screen's search box (see SEARCH_SCOPES
     // below) — typing only populates these; the table itself only reloads
@@ -1456,6 +1458,7 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
     state.screen = 'login'; state.master = null; state.dataV = { master: '', patients: '', stock: '' };
     swrClear(); state.suggestCache.patients = null; state.suggestCache.stock = null; // nothing of this session's data stays in memory
     state.pcheck.list = null; state.pcheck.pending = 0;
+    state.dash.data = null; state.dash.days = null;
     render();
   }
 
@@ -1935,12 +1938,89 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
   /* ================================================================== */
   /* DASHBOARD                                                            */
   /* ================================================================== */
-  function loadDash() {
-    var from = state.dash.from, to = state.dash.to;
-    call('getDashboardData', session.token, { dateFrom: from, dateTo: to }).then(function (res) {
-      if (state.dash.from !== from || state.dash.to !== to) return; // the range changed while this was loading
-      state.dash.data = res.data; render();
+  /* DASH-CALC */
+  /** The dashboard for from–to out of the per-day totals of getDashboardDays (see dashDays_ in Code.js). รายได้ = collected from
+   * customers + collected from the sales people; รายจ่าย = ค่าใช้จ่าย + จัดซื้อ + ส่วนแบ่งแพทย์ + ส่วนแบ่งเซลล์. */
+  function dashCompute(days, from, to, today) {
+    var r2 = function (n) { return Math.round((Number(n) || 0) * 100) / 100; };
+    var span = function (a, b) { var p = a.split('-'), q = b.split('-'); return Math.round((Date.UTC(q[0], q[1] - 1, q[2]) - Date.UTC(p[0], p[1] - 1, p[2])) / 86400000) + 1; };
+    var merge = function (into, map) { for (var k in map || {}) into[k] = (into[k] || 0) + map[k]; };
+    var revenueOf = function (o) { return (o.cr || 0) + (o.si || 0); };
+    var expenseOf = function (o) { var e = (o.ord || 0) + (o.ds || 0) + (o.ss || 0); for (var k in o.exp || {}) e += o.exp[k]; return e; };
+    var sum = function (a, b) {
+      var t = { cr: 0, proc: 0, promo: 0, canula: 0, drug: 0, si: 0, ds: 0, ss: 0, ord: 0, exp: {}, doc: {}, sal: {}, prm: {}, pay: {}, patients: {} };
+      days.forEach(function (o) {
+        if (o.d < a || o.d > b) return;
+        ['cr', 'proc', 'promo', 'canula', 'drug', 'si', 'ds', 'ss', 'ord'].forEach(function (f) { t[f] += o[f] || 0; });
+        ['exp', 'doc', 'sal', 'prm', 'pay'].forEach(function (f) { merge(t[f], o[f]); });
+        (o.pat || []).forEach(function (id) { t.patients[id] = true; });
+      });
+      var expenses = 0; for (var k in t.exp) expenses += t.exp[k];
+      t.totalRevenue = r2(t.cr + t.si);
+      t.totalExpense = r2(expenses + t.ord + t.ds + t.ss);
+      t.profit = r2(t.totalRevenue - t.totalExpense);
+      t.profitPct = t.totalRevenue > 0 ? (t.profit / t.totalRevenue) * 100 : 0;
+      t.customerCount = Object.keys(t.patients).length;
+      t.avgPerPatient = t.customerCount ? r2(t.cr / t.customerCount) : 0; // what one patient paid on average in the period
+      return t;
+    };
+    var chart = function (map) { return Object.keys(map).map(function (k) { return { label: k, value: map[k] }; }).sort(function (x, y) { return y.value - x.value; }); };
+    var cur = sum(from, to);
+    // The same totals for the period of the same length right before, for the ▲/▼ on each card.
+    var prevTo = dateShift(from, -1), prevFrom = dateShift(prevTo, -(span(from, to) - 1)), prev = sum(prevFrom, prevTo);
+
+    // per day, or per month past 62 days; every day / month of the period is listed
+    var byMonth = span(from, to) > 62, keyOf = function (d) { return byMonth ? d.substring(0, 7) : d; }, rows = [], at = {};
+    for (var d = from; d <= to; d = dateShift(d, 1)) {
+      var k = keyOf(d);
+      if (!at[k]) { at[k] = { key: k, revenue: 0, expense: 0, profit: 0, cases: 0 }; rows.push(at[k]); }
+      if (rows.length > 400) break;
+    }
+    days.forEach(function (o) {
+      var row = o.d >= from && o.d <= to ? at[keyOf(o.d)] : null;
+      if (row) { row.revenue += revenueOf(o); row.expense += expenseOf(o); row.cases += o.cases || 0; }
     });
+    rows.forEach(function (o) { o.revenue = r2(o.revenue); o.expense = r2(o.expense); o.profit = r2(o.revenue - o.expense); });
+
+    // the last 12 calendar months ending this month, whatever the period
+    var months = [], y = Number(today.slice(0, 4)), m = Number(today.slice(5, 7));
+    for (var i = 11; i >= 0; i--) months.push(new Date(Date.UTC(y, m - 1 - i, 1)).toISOString().slice(0, 7));
+    var monthly = months.map(function (month) {
+      var rev = 0, exp = 0;
+      days.forEach(function (o) { if (o.d.substring(0, 7) === month) { rev += revenueOf(o); exp += expenseOf(o); } });
+      return { month: month, revenue: rev, expense: exp, profit: rev - exp, profitPct: rev > 0 ? ((rev - exp) / rev) * 100 : 0 };
+    });
+
+    // what the clinic collects from customers by kind + from the sales people: the slices add up to รายได้รวม
+    var byType = {
+      'ค่าหัตถการ': cur.proc, 'โปรโมชัน': cur.promo, 'Canula': cur.canula, 'ค่ายา (ซื้อเพิ่ม/ยาทาน)': r2(cur.drug),
+      'รายการอื่นๆ': r2(cur.cr - cur.proc - cur.promo - cur.canula - cur.drug), 'รายได้จากเซลล์ (ยา)': r2(cur.si)
+    };
+    Object.keys(byType).forEach(function (k) { if (!(byType[k] > 0)) delete byType[k]; });
+    var byExpense = {};
+    merge(byExpense, cur.exp);
+    if (cur.ord > 0) byExpense['จัดซื้อ'] = (byExpense['จัดซื้อ'] || 0) + cur.ord;
+    if (cur.ds > 0) byExpense['ส่วนแบ่งแพทย์'] = (byExpense['ส่วนแบ่งแพทย์'] || 0) + cur.ds;
+    if (cur.ss > 0) byExpense['ส่วนแบ่งเซลล์'] = (byExpense['ส่วนแบ่งเซลล์'] || 0) + cur.ss;
+    var pay = {}; for (var p in cur.pay) pay[p] = r2(cur.pay[p]);
+
+    var stats = function (t) { return { totalRevenue: t.totalRevenue, totalExpense: t.totalExpense, profit: t.profit, profitPct: t.profitPct, customerCount: t.customerCount, avgPerPatient: t.avgPerPatient }; };
+    return {
+      period: { from: from, to: to },
+      stats: Object.assign(stats(cur), { customerRevenue: r2(cur.cr), salesIncome: r2(cur.si), doctorShare: r2(cur.ds), salesShare: r2(cur.ss) }),
+      prevPeriod: { from: prevFrom, to: prevTo }, prevStats: stats(prev),
+      series: { unit: byMonth ? 'month' : 'day', rows: rows },
+      paymentMix: chart(pay), monthlyTrend: monthly, revenueByType: chart(byType), doctorRevenue: chart(cur.doc),
+      salesRevenue: chart(cur.sal), expenseByCategory: chart(byExpense), promoRevenue: chart(cur.prm)
+    };
+  }
+  /* /DASH-CALC */
+  /** The picked range from what is held. */
+  function showDash() { state.dash.data = dashCompute(state.dash.days, state.dash.from, state.dash.to, todayStr()); render(); }
+  /** Opening the screen / รีเฟรช: what is held shows at once, and the per-day totals are asked for again behind it. */
+  function loadDash() {
+    if (state.dash.days) showDash();
+    call('getDashboardDays', session.token).then(function (res) { state.dash.days = res.data.days; showDash(); });
   }
   function statCard(icon, label, value) {
     /* Round 12: uniform navy icon circles (matching the theme reference
@@ -1993,8 +2073,9 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
   function setDashRange(from, to) {
     if (!from || !to) return;
     if (from > to) { var x = from; from = to; to = x; }
-    state.dash.from = from; state.dash.to = to; state.dash.data = null;
-    render(); loadDash();
+    state.dash.from = from; state.dash.to = to;
+    if (state.dash.days) { showDash(); return; } // worked out here, no request
+    state.dash.data = null; render(); loadDash();
   }
   function dashPreset(id) { var p = DASH_PRESETS.filter(function (x) { return x.id === id; })[0]; if (p) { var r = p.range(todayStr()); setDashRange(r[0], r[1]); } }
   /** A day "yyyy-MM-dd" or a month "yyyy-MM" → that range. */
@@ -2735,39 +2816,59 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
       _patientQuery: '', _patientSuggest: []
     }, emptyLineItemGroups()));
   }
+  var OPENING_RECORD = 'กำลังเปิดบันทึกการรักษา...';
+  /* Records fetched ahead of the click (the จัดยา page's editable ones), kept like the lists: memory only, dropped by any
+   * save of ours, and not used after RECORD_FRESH_MS. If another device changed one meanwhile, saving it is refused. */
+  var RECORD_FRESH_MS = 300000;
+  function prefetchRecords(ids) {
+    if (!ids.length) return;
+    var gen = swrGen;
+    call('getRecords', session.token, ids, gsOpts({ quiet: true, background: true })).then(function (res) {
+      if (gen !== swrGen) return;
+      (res.data || []).forEach(function (r) { swrPut('rec|' + r.id, { record: r, at: Date.now() }); });
+    }, function () { /* opening one fetches it then */ });
+  }
+  /** A copy of the held record (the form changes what it is given), or null. */
+  function heldRecordCopy(id) {
+    var h = swrGet('rec|' + id);
+    return h && Date.now() - h.at < RECORD_FRESH_MS ? JSON.parse(JSON.stringify(h.record)) : null;
+  }
   function editRecordModal(id) {
     state.records.opdPhotoUrl = null;
-    call('getRecord', session.token, id).then(function (res) {
-      var d = res.data;
-      d._patientQuery = d.patientName; d._patientSuggest = [];
-      ['ownMedItems', 'depositUseItems', 'messengerItems', 'procedureItems', 'withdrawItems', 'chargedMedItems', 'canulaItems', 'oralMedItems'].forEach(function (k) { d[k] = d[k] || []; });
-      d.useWithdraw = d.withdrawItems.length > 0;
-      // A record from before รายการหัตถการ only has its จำนวนเงินหัตถการ — show it as one line so it's kept.
-      if (!d.procedureItems.length && Number(d.amount) > 0) {
-        d.useProcedure = true;
-        d.procedureItems = [{ procId: '', name: 'หัตถการ (รายการเดิม)', price: Number(d.amount), amount: Number(d.amount) }];
-      }
-      // Lines saved before แพทย์ต่อรายการ belong to the record's one doctor.
-      d.procedureItems.concat(d.promoItems || []).forEach(function (l) { if (!l.doctorId) l.doctorId = d.doctorId || ''; });
-      // Canula lines from before ราคา/หน่วย + แพทย์ต่อรายการ: price = amount ÷ qty, doctor = the first หัตถการ/โปร line's.
-      var canulaDoc = (d.procedureItems.concat(d.promoItems || []).filter(function (l) { return l.doctorId; })[0] || {}).doctorId || d.doctorId || '';
-      d.canulaItems.forEach(function (l) {
-        if (!l.doctorId) l.doctorId = canulaDoc;
-        if ((l.unitPrice === undefined || l.unitPrice === null || l.unitPrice === '') && Number(l.qty) > 0) l.unitPrice = Math.round((Number(l.amount) || 0) / Number(l.qty) * 100) / 100;
-      });
-      // What this record already took from ยาฝาก is still available to it while editing (see depositUseOptions).
-      d._origPatientId = d.patientId; d._oldDepositUse = {};
-      d._origSalesId = d.salesId; // same sales person keeps the saved salesCommissionPct (see previewShares)
-      if (d.stockApplied && d.useDepositUse) d.depositUseItems.forEach(function (l) { d._oldDepositUse[l.itemId] = (d._oldDepositUse[l.itemId] || 0) + (Number(l.qty) || 0); });
-      openModal('record', d);
-      loadDraftDeposits();
-      loadDraftPendingWithdrawals(false);
-      if (d.opdImageFileId) {
-        call('getPhotoUrl', session.token, d.opdImageFileId, gsOpts({ quiet: true })).then(function (r) {
-          state.records.opdPhotoUrl = r.data; render();
-        });
-      }
+    var held = heldRecordCopy(id);
+    if (held) { openRecordForm(held); return; }
+    call('getRecord', session.token, id, gsOpts({ block: OPENING_RECORD })).then(function (res) { openRecordForm(res.data); }, function () { /* call() has said why */ });
+  }
+  /** The record form filled with a record as getRecord gives it. */
+  function openRecordForm(d) {
+    d._patientQuery = d.patientName; d._patientSuggest = [];
+    ['ownMedItems', 'depositUseItems', 'messengerItems', 'procedureItems', 'withdrawItems', 'chargedMedItems', 'canulaItems', 'oralMedItems'].forEach(function (k) { d[k] = d[k] || []; });
+    d.useWithdraw = d.withdrawItems.length > 0;
+    // A record from before รายการหัตถการ only has its จำนวนเงินหัตถการ — show it as one line so it's kept.
+    if (!d.procedureItems.length && Number(d.amount) > 0) {
+      d.useProcedure = true;
+      d.procedureItems = [{ procId: '', name: 'หัตถการ (รายการเดิม)', price: Number(d.amount), amount: Number(d.amount) }];
+    }
+    // Lines saved before แพทย์ต่อรายการ belong to the record's one doctor.
+    d.procedureItems.concat(d.promoItems || []).forEach(function (l) { if (!l.doctorId) l.doctorId = d.doctorId || ''; });
+    // Canula lines from before ราคา/หน่วย + แพทย์ต่อรายการ: price = amount ÷ qty, doctor = the first หัตถการ/โปร line's.
+    var canulaDoc = (d.procedureItems.concat(d.promoItems || []).filter(function (l) { return l.doctorId; })[0] || {}).doctorId || d.doctorId || '';
+    d.canulaItems.forEach(function (l) {
+      if (!l.doctorId) l.doctorId = canulaDoc;
+      if ((l.unitPrice === undefined || l.unitPrice === null || l.unitPrice === '') && Number(l.qty) > 0) l.unitPrice = Math.round((Number(l.amount) || 0) / Number(l.qty) * 100) / 100;
     });
+    // What this record already took from ยาฝาก is still available to it while editing (see depositUseOptions).
+    d._origPatientId = d.patientId; d._oldDepositUse = {};
+    d._origSalesId = d.salesId; // same sales person keeps the saved salesCommissionPct (see previewShares)
+    if (d.stockApplied && d.useDepositUse) d.depositUseItems.forEach(function (l) { d._oldDepositUse[l.itemId] = (d._oldDepositUse[l.itemId] || 0) + (Number(l.qty) || 0); });
+    openModal('record', d);
+    loadDraftDeposits();
+    loadDraftPendingWithdrawals(false);
+    if (d.opdImageFileId) {
+      call('getPhotoUrl', session.token, d.opdImageFileId, gsOpts({ quiet: true })).then(function (r) {
+        state.records.opdPhotoUrl = r.data; render();
+      });
+    }
   }
   function deleteRecordConfirm(id) {
     Swal.fire({ icon: 'warning', title: 'ลบบันทึกการรักษา?', showCancelButton: true, confirmButtonText: 'ลบ', cancelButtonText: 'ยกเลิก', confirmButtonColor: '#C08585' }).then(function (r) {
@@ -4933,14 +5034,19 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
       swrPut(key, res.data);
       if (key !== withdrawKey()) return; // a newer search / page is already on its way
       state.withdraw.list = res.data; state.withdraw.reloading = false; render();
+      prefetchRecords(res.data.items.filter(wdGroupEditable).map(wdGroupRecordId).filter(Boolean));
     });
   }
   /** A save can still be changed while its record has not reached รอชำระเงิน (the server also refuses ยาฝาก lines). */
   function wdGroupEditable(g) { return g.lines.every(function (w) { return w.recordStatus === 'dispensed' || w.recordStatus === 'waiting_doctor' || w.recordStatus === 'with_doctor'; }); }
+  /** The record a withdrawal group's สร้างบันทึกการรักษา opens ('' = none yet). */
+  function wdGroupRecordId(g) {
+    return (g.lines.filter(function (w) { return w.recordId && w.recordStatus !== 'completed'; })[0] || g.lines.filter(function (w) { return w.recordId; })[0] || {}).recordId || '';
+  }
   /** The จัดการ menu of a withdrawal group: สร้างบันทึกการรักษา (its record, or a new one), แก้ไข (the จัดยา form), ลบ (admin). */
   function wdGroupActions(g) {
     var acts = [];
-    var rec = (g.lines.filter(function (w) { return w.recordId && w.recordStatus !== 'completed'; })[0] || g.lines.filter(function (w) { return w.recordId; })[0] || {}).recordId;
+    var rec = wdGroupRecordId(g);
     if (rec) acts.push({ value: 'edit:' + rec, label: wdGroupEditable(g) ? 'สร้างบันทึกการรักษา' : 'เปิดบันทึกการรักษา', icon: 'edit_note' });
     else acts.push({ value: 'new', label: 'สร้างบันทึกการรักษา', icon: 'edit_note' });
     if (wdGroupEditable(g)) {
@@ -5028,7 +5134,7 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
   function withdrawToRecord(patientId) {
     var p = (state.suggestCache.patients || []).filter(function (x) { return x.id === patientId; })[0];
     if (p) { newRecordModalForPatient(p); return; }
-    call('getPatient', session.token, patientId).then(function (res) { newRecordModalForPatient(res.data); });
+    call('getPatient', session.token, patientId, gsOpts({ block: OPENING_RECORD })).then(function (res) { newRecordModalForPatient(res.data); }, function () { /* call() has said why */ });
   }
 
   /* ---- สร้างรายการเบิกยา: one patient + sales, several medicine lines ---- */
@@ -6538,7 +6644,7 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
   }
   /** Everything the screens hold is out of date after an import / delete. */
   function importRefreshAfter() {
-    state.suggestCache.patients = null; state.suggestCache.stock = null; state.dash.data = null; state.records.list = null; state.records.calData = null;
+    state.suggestCache.patients = null; state.suggestCache.stock = null; state.dash.data = null; state.dash.days = null; state.records.list = null; state.records.calData = null;
     state.withdraw.list = null; state.report.data = null; state.deposits.list = null; state.stock.list = null; state.board.data = null;
     refreshPatientsSuggestCache(); refreshStockSuggestCache();
   }
@@ -7058,7 +7164,7 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
       call('seedDemoData', session.token).then(function (res) {
         toast('success', res.message || 'สร้างข้อมูลตัวอย่างแล้ว');
         settingsData.doctors = null; settingsData.sales = null; settingsData.categories = null; settingsData.clinicInfo = null;
-        state.settings.staff = null; state.dash.data = null; state.suggestCache.patients = null; state.records.list = null;
+        state.settings.staff = null; state.dash.data = null; state.dash.days = null; state.suggestCache.patients = null; state.records.list = null;
         state.stock.list = null; state.expense.list = null; state.expense.orders = null;
         state.withdraw.list = null; state.report.data = null; state.stock.procedures = null; state.deposits.list = null;
         refreshMaster(); refreshPatientsSuggestCache(); refreshStockSuggestCache();
