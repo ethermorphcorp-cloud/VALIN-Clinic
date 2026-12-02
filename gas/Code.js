@@ -550,6 +550,34 @@ function getRows_(sheet) {
 }
 
 /**
+ * getRows_ with only the named columns (+ the first, which says a row holds data) — for a wide sheet read for a few fields:
+ * Records has 63 columns, most of them JSON, and getQueueAlerts / listMedWithdrawals need 4 or 5. Positions come from the
+ * header row; columns close together are read as one block. Rows with an empty first column are skipped like getRows_.
+ */
+function getColumnRows_(sheet, names) {
+  var last = sheet.getLastRow();
+  if (last < 2) return [];
+  var headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  var want = [headers[0]].concat(names.filter(function (n) { return n !== headers[0]; }));
+  var cols = want.map(function (n) { var i = headers.indexOf(n); if (i < 0) throw new Error('ไม่พบคอลัมน์ ' + n + ' ในชีต ' + sheet.getName()); return i; });
+  var sorted = cols.slice().sort(function (a, b) { return a - b; }), blocks = [];
+  sorted.forEach(function (c) { var b = blocks[blocks.length - 1]; if (b && c - b.to <= 3) b.to = c; else blocks.push({ from: c, to: c }); });
+  var n = last - 1, values = {}; // column index -> its n values
+  blocks.forEach(function (b) {
+    var v = sheet.getRange(2, b.from + 1, n, b.to - b.from + 1).getValues();
+    for (var c = b.from; c <= b.to; c++) values[c] = v.map(function (row) { return row[c - b.from]; });
+  });
+  var rows = [];
+  for (var r = 0; r < n; r++) {
+    if (values[cols[0]][r] === '' || values[cols[0]][r] === null) continue;
+    var obj = { _row: r + 2 };
+    want.forEach(function (name, k) { obj[name] = values[cols[k]][r]; });
+    rows.push(obj);
+  }
+  return rows;
+}
+
+/**
  * One row by the id in column A (RID, PatientID, ...) without reading the sheet: a text finder on the column, then that
  * row's cells — two calls however long the sheet is. Same shape as a getRows_ entry (with _row); null if there is none.
  */
@@ -3985,7 +4013,7 @@ function listMedWithdrawals(token, opts) {
     // and pages by these groups so a save never splits across pages.
     var groups = {}, order = [];
     var recStatus = {};
-    getRows_(getSheet_(CONFIG.SHEETS.RECORDS)).forEach(function (rr) { recStatus[rr.RID] = visitStatusOf_(rr); });
+    getColumnRows_(getSheet_(CONFIG.SHEETS.RECORDS), ['Status', 'VisitStatus']).forEach(function (rr) { recStatus[rr.RID] = visitStatusOf_(rr); });
     rows.sort(function (a, b) { return String(a.CreatedAt).localeCompare(String(b.CreatedAt)) || String(a.WithdrawID).localeCompare(String(b.WithdrawID)); });
     rows.forEach(function (r) {
       var key = r.BatchID || (dateStr_(r.Date) + '|' + r.PatientID + '|' + r.SalesID);
@@ -4054,7 +4082,7 @@ function getQueueAlerts(token) {
   return safeCall_(function () {
     requireAuth_(token, 'staff');
     var list = [];
-    getRows_(getSheet_(CONFIG.SHEETS.RECORDS)).forEach(function (r) {
+    getColumnRows_(getSheet_(CONFIG.SHEETS.RECORDS), ['Status', 'VisitStatus', 'QueueDoctor', 'PatientName']).forEach(function (r) {
       if (r.Status === 'cancelled' || visitStatusOf_(r) !== 'waiting_payment') return;
       list.push({ id: r.RID, queue: Number(r.QueueDoctor) || null, patientName: r.PatientName });
     });
@@ -4630,7 +4658,8 @@ function listPurchaseChecks(token, opts) {
     requireAuth_(token, 'staff');
     opts = opts || {};
     var status = opts.status === 'received' ? 'received' : 'pending';
-    var rows = getRows_(getSheet_(CONFIG.SHEETS.ORDERS)).filter(function (o) { return orderStatusOf_(o) === status; });
+    var allOrders = getRows_(getSheet_(CONFIG.SHEETS.ORDERS));
+    var rows = allOrders.filter(function (o) { return orderStatusOf_(o) === status; });
     var lineRows = getRows_(getSheet_(CONFIG.SHEETS.ORDER_LINES)), byPo = {};
     lineRows.forEach(function (l) { (byPo[l.PoID] = byPo[l.PoID] || []).push(l); });
     var q = String(opts.q || '').trim().toLowerCase();
@@ -4644,7 +4673,7 @@ function listPurchaseChecks(token, opts) {
         : String(b.ReceivedAt || b.CreatedAt).localeCompare(String(a.ReceivedAt || a.CreatedAt));
     });
     var counts = { pending: 0 };
-    getRows_(getSheet_(CONFIG.SHEETS.ORDERS)).forEach(function (o) { if (orderStatusOf_(o) === 'pending') counts.pending++; });
+    allOrders.forEach(function (o) { if (orderStatusOf_(o) === 'pending') counts.pending++; });
     var page = paginate_(rows, opts.page, opts.pageSize);
     var stockById = {};
     getRows_(getSheet_(CONFIG.SHEETS.STOCK)).forEach(function (st) { stockById[st.ItemID] = st; });
@@ -4870,7 +4899,8 @@ function getDashboardData(token, opts) {
     var paidRecords = allRecords.filter(function (r) { return r.Status === 'paid'; });
     var allExpenses = getRows_(getSheet_(CONFIG.SHEETS.EXPENSES));
     var allOrders = getRows_(getSheet_(CONFIG.SHEETS.ORDERS)).filter(function (o) { return orderStatusOf_(o) === 'received'; }); // a PO waiting to be checked is not spent yet
-    var salesRows = salesReportRows_(function () { return true; });
+    // the Records rows already read (one read of the widest sheet, not two)
+    var salesRows = salesReportRows_(function () { return true; }, { withdrawals: getRows_(getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS)), records: allRecords });
     var archiveRows = getRows_(getSheet_(CONFIG.SHEETS.DAILY_SUMMARY));
     var src = { paidRecords: paidRecords, allExpenses: allExpenses, allOrders: allOrders, salesRows: salesRows, archiveRows: archiveRows };
     var recordTotalCollected_ = recordCollected_;
@@ -4898,7 +4928,7 @@ function getDashboardData(token, opts) {
     paidRecords.forEach(function (r) { var m = monthKey_(dateStr_(r.Date)); if (monthlyExpense[m] !== undefined) monthlyExpense[m] += (Number(r.DoctorShare) || 0) + (Number(r.SalesShare) || 0); });
     allExpenses.forEach(function (r) { var m = monthKey_(dateStr_(r.Date)); if (monthlyExpense[m] !== undefined) monthlyExpense[m] += Number(r.Amount) || 0; });
     allOrders.forEach(function (r) { var m = monthKey_(dateStr_(r.Date)); if (monthlyExpense[m] !== undefined) monthlyExpense[m] += Number(r.TotalAmount) || 0; });
-    var archMonthly = archiveMonthly_();
+    var archMonthly = archiveMonthly_(archiveRows);
     var monthlyTrend = months.map(function (m) {
       var rev = monthlyRevenue[m] + ((archMonthly[m] || {}).revenue || 0), exp = monthlyExpense[m] + ((archMonthly[m] || {}).expense || 0);
       // Round 15 item 8.2: "profit" (บาท) is new, additive — the trend chart
@@ -7223,9 +7253,9 @@ function archiveSummary_(dateFrom, dateTo, rows) {
 }
 
 /** Archived revenue / expense per month {yyyy-MM: {revenue, expense}} for the dashboard's monthly trend. */
-function archiveMonthly_() {
+function archiveMonthly_(rows) { // rows: the DailySummary rows when already read
   var out = {};
-  getRows_(getSheet_(CONFIG.SHEETS.DAILY_SUMMARY)).forEach(function (r) {
+  (rows || getRows_(getSheet_(CONFIG.SHEETS.DAILY_SUMMARY))).forEach(function (r) {
     var m = monthKey_(dateStr_(r.Date)), amt = Number(r.Amount) || 0;
     var o = out[m] || (out[m] = { revenue: 0, expense: 0 });
     if (r.Metric === 'customerRevenue' || r.Metric === 'salesIncome') o.revenue += amt;

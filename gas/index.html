@@ -2321,9 +2321,9 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
     call('savePatient', session.token, d).then(function () {
       toast('success', 'บันทึกข้อมูลคนไข้แล้ว'); closeModal(); refreshPatientsSuggestCache();
       // A "(รออัพเดท)" patient's name is on the records / withdrawals already (the server carries the new one over): redraw what shows it.
-      if (state.board.data) loadBoard();
-      if (state.withdraw.list) loadWithdrawals();
-      if (state.records.list) loadRecords();
+      if (onScreen('board')) loadBoard();
+      if (onScreen('withdraw')) loadWithdrawals();
+      if (onScreen('records')) loadRecords();
     });
   }
 
@@ -2681,7 +2681,7 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
       if (!res.ok) return;
       state.receiptPreview = { id: id, receiptNo: res.data.receiptNo, html: res.data.html };
       renderReceiptPreview();
-      if (state.records.list) loadRecords();
+      if (onScreen('records')) loadRecords();
     });
   }
   var receiptPreviewEl = document.getElementById('receiptPreviewRoot');
@@ -4051,16 +4051,18 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
       // when the modal was opened from calendar view, since loadRecords()
       // only refetches the table's listRecords data.
       afterRecordWrite();
-      if (state.stock.list) loadStock();
+      if (onScreen('stock') && state.stock.list) loadStock();
       if (thenPay && res.data) openPaymentModal(res.data);
     });
   }
-  /** Refreshes everything a record save/payment can change that is on screen. */
+  /** True while that screen is open. Lists fed by other screens' saves reload whenever their screen opens (go()), so a
+   * save refreshes only the one on screen — not every list loaded once before. */
+  function onScreen(id) { return state.screen === id; }
+  /** Refreshes everything a record save/payment can change that is on screen (the others reload when opened — go()). */
   function afterRecordWrite() {
-    loadRecords();
-    if (state.board.data) loadBoard();
-    if (state.records.calData) loadCalendar();
-    if (state.withdraw.list) loadWithdrawals();
+    if (onScreen('records')) { loadRecords(); if (state.records.calData) loadCalendar(); }
+    if (onScreen('board')) loadBoard();
+    if (onScreen('withdraw')) loadWithdrawals();
     if (state.screen === 'deposits') loadDeposits();
   }
 
@@ -5067,10 +5069,10 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
       closeModal();
       refreshStockSuggestCache();
       if (res.data && res.data.newPatientId) { refreshPatientsSuggestCache(); } // the typed name is now a patient (รออัพเดท)
-      if (state.board.data) loadBoard();
-      loadWithdrawals();
-      if (state.stock.list) loadStock();
-      if (state.records.list) loadRecords();
+      if (onScreen('board')) loadBoard();
+      if (onScreen('withdraw')) loadWithdrawals();
+      if (onScreen('stock') && state.stock.list) loadStock();
+      if (onScreen('records')) loadRecords();
       if (state.records.calData) loadCalendar();
       // Next step of the flow: the บันทึกการรักษา this opened (สถานะ จัดยาแล้ว).
       Swal.fire({ icon: 'success', title: 'บันทึกการเบิกยาแล้ว', text: (typedName ? 'สร้างประวัติคนไข้ “' + typedName + ' ' + PENDING_NAME_TAG + '” ให้แล้ว (แก้ไขได้จากหน้าระหว่างดำเนินการ) · ' : '') + 'สถานะ จัดยาแล้ว — ไปเพิ่มหัตถการ / รายการอื่นๆ ที่บันทึกการรักษาต่อเลยไหม?', showCancelButton: true, confirmButtonText: 'บันทึกการรักษา', cancelButtonText: 'ภายหลัง' }).then(function (r) {
