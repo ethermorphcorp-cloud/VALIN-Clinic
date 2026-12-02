@@ -396,7 +396,12 @@ var CONFIG = {
     // the version makes every previously-cached range unreachable at once.
     DASH_KEY_PREFIX: 'DASH_V1_',
     DASH_VERSION_KEY: 'DASH_VERSION_V1',
-    DASH_TTL: 1800 // 30 min — safe because correctness comes from the version bump, not the TTL
+    DASH_TTL: 1800, // 30 min — safe because correctness comes from the version bump, not the TTL
+    // The stamp of each cached list the browser keeps (master / patients / stock, see dataVersion_).
+    DATA_VERSION_PREFIX: 'DATAVER_',
+    // saveMedWithdrawal's answer per browser clientKey, so a resent save is not saved twice.
+    WITHDRAW_KEY_PREFIX: 'WDKEY_',
+    WITHDRAW_KEY_TTL: 21600
   },
   PAGE_SIZE_DEFAULT: 15
 };
@@ -1042,8 +1047,14 @@ function resetStaffPassword(token, staffId, row) {
  * and (admin only) the staff list. Cached in CacheService for CONFIG.CACHE.MASTER_DATA_TTL
  * seconds; invalidated by invalidateMasterCache_() whenever underlying sheets change.
  */
-function getMasterData(token) {
+function getMasterData(token, have) {
   var session = requireAuth_(token, 'staff');
+  return masterPart_(session, have);
+}
+/** `have` = the stamp of the copy the browser holds: unchanged → {same: true} and nothing is read or sent. */
+function masterPart_(session, have) {
+  var v = dataVersion_(CONFIG.CACHE.MASTER_DATA_KEY); // before reading: a change while reading leaves the browser an old stamp, so it asks again
+  if (have && have === v) return { ok: true, same: true, v: v };
   var cache = CacheService.getScriptCache();
   var raw = cache.get(CONFIG.CACHE.MASTER_DATA_KEY);
   var data;
@@ -1051,11 +1062,42 @@ function getMasterData(token) {
     data = JSON.parse(raw);
   } else {
     data = buildMasterData_();
-    cache.put(CONFIG.CACHE.MASTER_DATA_KEY, JSON.stringify(data), CONFIG.CACHE.MASTER_DATA_TTL);
+    try { cache.put(CONFIG.CACHE.MASTER_DATA_KEY, JSON.stringify(data), CONFIG.CACHE.MASTER_DATA_TTL); } catch (e) { /* too big / unavailable — live data still returned */ }
   }
   var result = Object.assign({}, data);
   if (session.level !== 'admin') delete result.staff; // staff list is admin-only
-  return { ok: true, data: result };
+  return { ok: true, data: result, v: v };
+}
+
+/**
+ * The stamp of one cached list (master / patients / stock): it changes whenever that list's cache is dropped
+ * (bumpDataVersion_ in the invalidate*_ helpers). The browser keeps the list with its stamp, sends the stamp back and gets
+ * the list again only when it differs. It starts with the list's cache key, so a new payload shape (a new _V key) also
+ * reads as changed. A stamp lost from CacheService just becomes a new one — one extra download, never stale data.
+ */
+function dataVersion_(cacheKey) {
+  var k = CONFIG.CACHE.DATA_VERSION_PREFIX + cacheKey;
+  try {
+    var cache = CacheService.getScriptCache(), v = cache.get(k);
+    if (!v) { v = cacheKey + ':' + Utilities.getUuid().slice(0, 8); cache.put(k, v, 21600); }
+    return v;
+  } catch (e) { return cacheKey + ':' + Utilities.getUuid().slice(0, 8); } // no cache: always "changed"
+}
+function bumpDataVersion_(cacheKey) {
+  try { CacheService.getScriptCache().remove(CONFIG.CACHE.DATA_VERSION_PREFIX + cacheKey); } catch (e) { /* ignore */ }
+}
+
+/**
+ * Start-up in one request (was getCurrentUser + getMasterData + listAllPatientsLite + listAllStockLite): the session's user
+ * and the three lists, each {data, v} or {same: true, v} when `have` (the stamps the browser holds: {master, patients,
+ * stock}) still match. An expired session answers ok:false like any call.
+ */
+function getBootData(token, have) {
+  return safeCall_(function () {
+    var session = requireAuth_(token, 'staff');
+    have = have || {};
+    return { ok: true, user: session, master: masterPart_(session, have.master), patients: patientsLitePart_(have.patients), stock: stockLitePart_(have.stock) };
+  });
 }
 
 // Doctors/Sales use a 'Status' column with values 'active' | 'inactive'.
@@ -1099,6 +1141,7 @@ function buildMasterData_() {
 
 function invalidateMasterCache_() {
   CacheService.getScriptCache().remove(CONFIG.CACHE.MASTER_DATA_KEY);
+  bumpDataVersion_(CONFIG.CACHE.MASTER_DATA_KEY);
 }
 
 /**
@@ -1111,26 +1154,32 @@ function invalidateMasterCache_() {
  * The lists are stored in several CacheService values (each capped at 100KB),
  * see cachePutChunked_, so they stay cached however many rows there are.
  */
-function listAllPatientsLite(token) {
+function listAllPatientsLite(token, have) {
   return safeCall_(function () {
     requireAuth_(token, 'staff');
-    var cached = cacheGetChunked_(CONFIG.CACHE.PATIENTS_LITE_KEY);
-    if (cached) return { ok: true, data: cached };
-    var rows = getRows_(getSheet_(CONFIG.SHEETS.PATIENTS));
-    var data = rows.map(function (p) {
-      return {
-        id: p.ID, hn: p.HN || '', firstName: p.FirstName, lastName: p.LastName, nickname: p.Nickname || '', phone: p.Phone,
-        gender: p.Gender || '', email: p.Email || '', dob: dateStr_(p.DOB), photoFileId: p.PhotoFileId || '',
-        joinedDate: dateStr_(p.JoinedDate),
-        createdAt: p.CreatedAt instanceof Date ? Utilities.formatDate(p.CreatedAt, Session.getScriptTimeZone() || 'Asia/Bangkok', 'yyyy-MM-dd HH:mm:ss') : String(p.CreatedAt || '')
-      };
-    });
-    cachePutChunked_(CONFIG.CACHE.PATIENTS_LITE_KEY, data, CONFIG.CACHE.LITE_TTL);
-    return { ok: true, data: data };
+    return patientsLitePart_(have);
   });
+}
+function patientsLitePart_(have) {
+  var v = dataVersion_(CONFIG.CACHE.PATIENTS_LITE_KEY);
+  if (have && have === v) return { ok: true, same: true, v: v };
+  var cached = cacheGetChunked_(CONFIG.CACHE.PATIENTS_LITE_KEY);
+  if (cached) return { ok: true, data: cached, v: v };
+  var rows = getRows_(getSheet_(CONFIG.SHEETS.PATIENTS));
+  var data = rows.map(function (p) {
+    return {
+      id: p.ID, hn: p.HN || '', firstName: p.FirstName, lastName: p.LastName, nickname: p.Nickname || '', phone: p.Phone,
+      gender: p.Gender || '', email: p.Email || '', dob: dateStr_(p.DOB), photoFileId: p.PhotoFileId || '',
+      joinedDate: dateStr_(p.JoinedDate),
+      createdAt: p.CreatedAt instanceof Date ? Utilities.formatDate(p.CreatedAt, Session.getScriptTimeZone() || 'Asia/Bangkok', 'yyyy-MM-dd HH:mm:ss') : String(p.CreatedAt || '')
+    };
+  });
+  cachePutChunked_(CONFIG.CACHE.PATIENTS_LITE_KEY, data, CONFIG.CACHE.LITE_TTL);
+  return { ok: true, data: data, v: v };
 }
 function invalidatePatientsLiteCache_() {
   cacheRemoveChunked_(CONFIG.CACHE.PATIENTS_LITE_KEY);
+  bumpDataVersion_(CONFIG.CACHE.PATIENTS_LITE_KEY);
 }
 
 /**
@@ -1182,21 +1231,27 @@ function cacheRemoveChunked_(key) {
 }
 
 /** Stock list counterpart (the pickers' dropdown/suggest data). */
-function listAllStockLite(token) {
+function listAllStockLite(token, have) {
   return safeCall_(function () {
     requireAuth_(token, 'staff');
-    var cached = cacheGetChunked_(CONFIG.CACHE.STOCK_LITE_KEY);
-    if (cached) return { ok: true, data: cached };
-    var rows = getRows_(getSheet_(CONFIG.SHEETS.STOCK));
-    var data = rows.map(function (s) {
-      return { id: s.ItemID, name: s.Name, category: s.Category, unit: s.Unit, packUnit: stockPack_(s).unit, packSize: stockPack_(s).size, smallPrice: stockPack_(s).size > 1 ? numOrNull_(s.SmallPrice) : null, qty: Number(s.Qty) || 0, type: stockTypeOf_(s), prices: STOCK_PRICE_TIERS.map(function (t) { return numOrNull_(s['Price' + t]); }) };
-    });
-    cachePutChunked_(CONFIG.CACHE.STOCK_LITE_KEY, data, CONFIG.CACHE.LITE_TTL);
-    return { ok: true, data: data };
+    return stockLitePart_(have);
   });
+}
+function stockLitePart_(have) {
+  var v = dataVersion_(CONFIG.CACHE.STOCK_LITE_KEY);
+  if (have && have === v) return { ok: true, same: true, v: v };
+  var cached = cacheGetChunked_(CONFIG.CACHE.STOCK_LITE_KEY);
+  if (cached) return { ok: true, data: cached, v: v };
+  var rows = getRows_(getSheet_(CONFIG.SHEETS.STOCK));
+  var data = rows.map(function (s) {
+    return { id: s.ItemID, name: s.Name, category: s.Category, unit: s.Unit, packUnit: stockPack_(s).unit, packSize: stockPack_(s).size, smallPrice: stockPack_(s).size > 1 ? numOrNull_(s.SmallPrice) : null, qty: Number(s.Qty) || 0, type: stockTypeOf_(s), prices: STOCK_PRICE_TIERS.map(function (t) { return numOrNull_(s['Price' + t]); }) };
+  });
+  cachePutChunked_(CONFIG.CACHE.STOCK_LITE_KEY, data, CONFIG.CACHE.LITE_TTL);
+  return { ok: true, data: data, v: v };
 }
 function invalidateStockLiteCache_() {
   cacheRemoveChunked_(CONFIG.CACHE.STOCK_LITE_KEY);
+  bumpDataVersion_(CONFIG.CACHE.STOCK_LITE_KEY);
 }
 
 /* ======================================================================
@@ -3658,7 +3713,7 @@ function saveRecord(token, record) {
       // สถานะหลังบันทึก = the form's dropdown (saveStatus); an older client's complete means รอชำระเงิน. A paid record stays เสร็จสิ้น.
       // พบแพทย์ without a doctor on the record takes the first หัตถการ/โปร line's doctor.
       var saveStatus = record.saveStatus ? String(record.saveStatus) : (record.complete ? 'waiting_payment' : '');
-      if (saveStatus === 'with_doctor' && !obj.VisitDoctorID && !firstDoctorRef && visitStatusOf_(obj) !== 'with_doctor') throw ValidationError_('เลือก "พบแพทย์" ได้เมื่อมีรายการหัตถการ/โปรที่ระบุแพทย์ — หรือเปลี่ยนสถานะที่หน้าระหว่างดำเนินการ');
+      if (saveStatus === 'with_doctor' && !obj.VisitDoctorID && !firstDoctorRef && visitStatusOf_(obj) !== 'with_doctor') throw ValidationError_('เลือก "พบแพทย์" ได้เมื่อมีรายการหัตถการ/โปรที่ระบุแพทย์ — หรือเปลี่ยนสถานะจากเมนูจัดการที่หน้าบันทึกการรักษา');
       if (saveStatus && visitStatusOf_(obj) !== 'completed') applyVisitStatus_(obj, saveStatus, todayStr_(), false, saveStatus === 'with_doctor' && !obj.VisitDoctorID ? firstDoctorRef : null);
       obj.VisitStatus = visitStatusOf_(obj);
 
@@ -4148,6 +4203,11 @@ function saveMedWithdrawal(token, payload) {
     lock.waitLock(30000);
     beginWriteScope_();
     try {
+      // clientKey: the browser's id for this save — sent again (a retry after a lost answer), it gets the first answer back
+      // instead of a second withdrawal.
+      var keyCk = payload.clientKey ? CONFIG.CACHE.WITHDRAW_KEY_PREFIX + String(payload.clientKey).slice(0, 64) : '';
+      var seen = keyCk ? CacheService.getScriptCache().get(keyCk) : null;
+      if (seen) return JSON.parse(seen);
       var patient = payload.patientId ? getRows_(getSheet_(CONFIG.SHEETS.PATIENTS)).filter(function (p) { return p.ID === payload.patientId; })[0] : null;
       if (payload.patientId && !patient) throw ValidationError_('ไม่พบข้อมูลคนไข้ที่เลือก');
       var sales = getRows_(getSheet_(CONFIG.SHEETS.SALES)).filter(function (s) { return s.SalesID === payload.salesId; })[0];
@@ -4195,12 +4255,38 @@ function saveMedWithdrawal(token, payload) {
       appendRow_(getSheet_(CONFIG.SHEETS.RECORDS), CONFIG.HEADERS.Records, rec);
       writeAudit_(session, 'CREATE', 'MedWithdrawal', rows.map(function (r) { return r.WithdrawID; }).join(','), patientName + ' x' + rows.length + ' → ' + rid);
       bumpDashboardCacheVersion_();
-      return { ok: true, data: { ids: rows.map(function (r) { return r.WithdrawID; }), recordId: rid, newPatientId: newPatientId } };
+      var result = { ok: true, data: { ids: rows.map(function (r) { return r.WithdrawID; }), recordId: rid, newPatientId: newPatientId } };
+      if (keyCk) { try { CacheService.getScriptCache().put(keyCk, JSON.stringify(result), CONFIG.CACHE.WITHDRAW_KEY_TTL); } catch (e) { /* no dedupe this time */ } }
+      return result;
     } finally {
       endWriteScope_();
       lock.releaseLock();
     }
   });
+}
+
+/**
+ * จัดยา then บันทึกการรักษา in one request: the browser holds a จัดยา save for up to a minute (see holdWithdrawal) and,
+ * when the record form opened from it is saved, sends both. `record` is the form as saveRecord takes it; its ยาจากใบเบิก
+ * lines name the unsent lines as 'pending:<index in withdrawal.lines>'. The withdrawal is saved first (it opens the
+ * record); if the record then fails, the withdrawal stays saved and the answer says so (recordError), so the form can be
+ * corrected and saved as that record. Returns {withdrawal: {ids, recordId, newPatientId}, record, recordError}.
+ */
+function saveWithdrawalAndRecord(token, withdrawal, record) {
+  withdrawal = Object.assign({}, withdrawal || {});
+  record = Object.assign({}, record || {});
+  if (record.patientId) withdrawal.patientId = record.patientId; // the patient picked again on the form wins
+  var w = saveMedWithdrawal(token, withdrawal);
+  if (!w || !w.ok) return w;
+  var d = w.data;
+  record.id = d.recordId;
+  record.patientId = record.patientId || d.newPatientId || withdrawal.patientId;
+  record.withdrawItems = (Array.isArray(record.withdrawItems) ? record.withdrawItems : []).map(function (l) {
+    var m = /^pending:(\d+)$/.exec(String(l && l.withdrawId || ''));
+    return m ? Object.assign({}, l, { withdrawId: d.ids[Number(m[1])] || '' }) : l;
+  });
+  var r = saveRecord(token, record);
+  return { ok: true, data: { withdrawal: d, record: r && r.ok ? r.data : null, recordError: r && !r.ok ? String(r.message || 'บันทึกการรักษาไม่สำเร็จ') : '' } };
 }
 
 /**
@@ -4237,41 +4323,152 @@ function recordHasContent_(r) {
     !!r.OpdImageFileId || !!String(r.Detail || '').trim() || !!String(r.Note || '').trim() || (r.Status && r.Status !== 'unpaid');
 }
 
+/** An older client deletes one line at a time. */
+function deleteMedWithdrawal(token, id) { return deleteMedWithdrawals(token, [id]); }
+
 /**
- * Admin-only; puts the line's qty back into Stock and takes it off its
- * บันทึกการรักษา (which goes too if that was all it held). Refused once the
- * record is เสร็จสิ้น, or if part of the line was put into ยาฝาก.
+ * Admin-only; deletes จัดยา-เบิกยา lines (the จัดการ › ลบ menu sends a whole save): their qty goes back into Stock and
+ * they come off their บันทึกการรักษา (which goes too if that was all it held). Refused once the record is รอชำระเงิน /
+ * เสร็จสิ้น, or if part of a line was put into ยาฝาก. Nothing is written unless every line passes.
  */
-function deleteMedWithdrawal(token, id) {
+function deleteMedWithdrawals(token, ids) {
   return safeCall_(function () {
     var session = requireAuth_(token, 'admin');
+    var want = {};
+    (Array.isArray(ids) ? ids : []).forEach(function (id) { if (id) want[String(id)] = true; });
+    if (!Object.keys(want).length) throw ValidationError_('ไม่พบรายการ');
     var lock = LockService.getScriptLock();
     lock.waitLock(30000);
     try {
       var sheet = getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS);
-      var row = getRows_(sheet).filter(function (r) { return r.WithdrawID === id; })[0];
-      if (!row) throw ValidationError_('ไม่พบรายการ');
-      var recSheet = getSheet_(CONFIG.SHEETS.RECORDS);
-      var rec = row.RecordID ? getRows_(recSheet).filter(function (r) { return r.RID === row.RecordID; })[0] : null;
-      var recUpdate = null;
-      if (rec) {
-        if (visitStatusOf_(rec) === 'waiting_payment' || visitStatusOf_(rec) === 'completed') throw ValidationError_('บันทึกการรักษา ' + rec.RID + ' อยู่ในขั้นรอชำระเงิน/เสร็จสิ้นแล้ว — ลบรายการยานี้ออกจากบันทึกการรักษานั้นก่อน');
+      var rows = getRows_(sheet).filter(function (r) { return want[r.WithdrawID]; });
+      if (!rows.length) throw ValidationError_('ไม่พบรายการ (อาจถูกลบไปแล้ว)');
+      var recSheet = getSheet_(CONFIG.SHEETS.RECORDS), recs = {};
+      if (rows.some(function (r) { return r.RecordID; })) getRows_(recSheet).forEach(function (r) { recs[r.RID] = r; });
+      var recUpdates = {}, give = {};
+      rows.forEach(function (row) {
+        give[row.ItemID] = round2_((give[row.ItemID] || 0) + (Number(row.Qty) || 0));
+        var rec = row.RecordID && (recUpdates[row.RecordID] || recs[row.RecordID]);
+        if (!rec) return;
+        if (visitStatusOf_(rec) === 'waiting_payment' || visitStatusOf_(rec) === 'completed') throw ValidationError_('บันทึกการรักษา ' + rec.RID + ' อยู่ในขั้นรอชำระเงิน/เสร็จสิ้นแล้ว — ลบรายการยาออกจากบันทึกการรักษานั้นก่อน');
         var items = parseLineItems_(rec.WithdrawJSON);
-        var mine = items.filter(function (l) { return l.withdrawId === id; })[0];
-        if (mine && Number(mine.qtyDeposit) > 0) throw ValidationError_('รายการนี้มียาฝากในบันทึกการรักษา ' + rec.RID + ' — แก้ที่บันทึกการรักษาก่อน');
-        recUpdate = Object.assign({}, rec, { WithdrawJSON: JSON.stringify(items.filter(function (l) { return l.withdrawId !== id; })), UpdatedAt: nowStr_() });
+        var mine = items.filter(function (l) { return l.withdrawId === row.WithdrawID; })[0];
+        if (mine && Number(mine.qtyDeposit) > 0) throw ValidationError_(row.ItemName + ' มียาฝากในบันทึกการรักษา ' + rec.RID + ' — แก้ที่บันทึกการรักษาก่อน');
+        recUpdates[rec.RID] = Object.assign({}, rec, { WithdrawJSON: JSON.stringify(items.filter(function (l) { return l.withdrawId !== row.WithdrawID; })), UpdatedAt: nowStr_() });
+      });
+      applyStockEffects_(session, give, {}, 'ลบรายการจัดยา-เบิกยา ' + rows.map(function (r) { return r.WithdrawID; }).join(',') + ' · ' + rows[0].PatientName, 'withdraw');
+      // Bottom-up, so the row numbers still to delete stay right.
+      rows.map(function (r) { return r._row; }).sort(function (a, b) { return b - a; }).forEach(function (n) { deleteRowByIndex_(sheet, n); });
+      var recDeletes = [];
+      Object.keys(recUpdates).forEach(function (rid) {
+        var u = recUpdates[rid];
+        if (recordHasContent_(u) || parseLineItems_(u.WithdrawJSON).length) updateRowByIndex_(recSheet, CONFIG.HEADERS.Records, u._row, u);
+        else recDeletes.push(u._row);
+      });
+      recDeletes.sort(function (a, b) { return b - a; }).forEach(function (n) { deleteRowByIndex_(recSheet, n); });
+      if (Object.keys(recUpdates).length) bumpDashboardCacheVersion_();
+      writeAudit_(session, 'DELETE', 'MedWithdrawal', rows.map(function (r) { return r.WithdrawID; }).join(','), rows[0].PatientName + ' ' + rows.map(function (r) { return r.ItemName + ' x' + r.Qty; }).join(', '));
+      return { ok: true };
+    } finally {
+      lock.releaseLock();
+    }
+  });
+}
+
+/**
+ * แก้ไข from the จัดยา-เบิกยา list (opens the จัดยา form): payload {ids (the save's line ids), date, salesId, note,
+ * photoFileIds, lines:[{itemId, qty}]}. The patient stays. A line keeps its WithdrawID (and ราคาทุน) when its ยา is still
+ * on the form; lines taken off are deleted, new ones added — Stock moves by the difference only. Its บันทึกการรักษา follows
+ * (รายการยาจากใบเบิก, and date / sales while it is still จัดยาแล้ว). Refused once that record is รอชำระเงิน / เสร็จสิ้น or
+ * has ยาฝาก from these lines (as ลบ is).
+ */
+function updateMedWithdrawal(token, payload) {
+  return safeCall_(function () {
+    var session = requireAuth_(token, 'staff');
+    payload = payload || {};
+    requireFields_(payload, { date: 'วันที่', salesId: 'ชื่อเซลล์' });
+    requireDateStr_(payload.date, 'วันที่');
+    var want = {};
+    (Array.isArray(payload.ids) ? payload.ids : []).forEach(function (id) { if (id) want[String(id)] = true; });
+    if (!Object.keys(want).length) throw ValidationError_('ไม่พบรายการเบิกยา');
+    var lines = (Array.isArray(payload.lines) ? payload.lines : []).filter(function (l) { return l && l.itemId; });
+    if (!lines.length) throw ValidationError_('กรุณาเลือกยาอย่างน้อย 1 รายการ (ถ้าจะยกเลิกทั้งหมด ใช้เมนูลบ)');
+
+    var lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      var sheet = getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS);
+      var old = getRows_(sheet).filter(function (w) { return want[w.WithdrawID]; });
+      if (!old.length) throw ValidationError_('ไม่พบรายการเบิกยา (อาจถูกลบไปแล้ว)');
+      var rid = old[0].RecordID || '';
+      if (old.some(function (w) { return (w.RecordID || '') !== rid; })) throw ValidationError_('รายการเบิกนี้อยู่ในบันทึกการรักษาหลายใบ — แก้รายการยาที่บันทึกการรักษาแทน');
+      var recSheet = getSheet_(CONFIG.SHEETS.RECORDS);
+      var rec = rid ? getRowById_(recSheet, CONFIG.HEADERS.Records, rid) : null;
+      var recItems = rec ? parseLineItems_(rec.WithdrawJSON) : [];
+      if (rec) {
+        var st = visitStatusOf_(rec);
+        if (st === 'waiting_payment' || st === 'completed') throw ValidationError_('บันทึกการรักษา ' + rid + ' อยู่ในขั้นรอชำระเงิน/เสร็จสิ้นแล้ว — แก้รายการยาที่บันทึกการรักษานั้นแทน');
+        if (recItems.some(function (l) { return want[l.withdrawId] && Number(l.qtyDeposit) > 0; })) throw ValidationError_('รายการนี้มียาฝากในบันทึกการรักษา ' + rid + ' — แก้ที่บันทึกการรักษาก่อน');
       }
-      var give = {};
-      give[row.ItemID] = Number(row.Qty) || 0;
-      applyStockEffects_(session, give, {}, 'ลบรายการจัดยา-เบิกยา ' + id + ' · ' + row.PatientName, 'withdraw');
-      deleteRowByIndex_(sheet, row._row);
-      if (recUpdate) {
-        if (recordHasContent_(recUpdate) || parseLineItems_(recUpdate.WithdrawJSON).length) updateRowByIndex_(recSheet, CONFIG.HEADERS.Records, recUpdate._row, recUpdate);
-        else deleteRowByIndex_(recSheet, recUpdate._row);
+      var sales = getRows_(getSheet_(CONFIG.SHEETS.SALES)).filter(function (s) { return s.SalesID === payload.salesId; })[0];
+      if (!sales) throw ValidationError_('ไม่พบข้อมูลเซลล์ที่เลือก');
+      var stockById = {};
+      getRows_(getSheet_(CONFIG.SHEETS.STOCK)).forEach(function (r) { stockById[r.ItemID] = r; });
+
+      var give = {}, take = {}, pool = old.slice(), now = nowStr_();
+      old.forEach(function (w) { give[w.ItemID] = round2_((give[w.ItemID] || 0) + (Number(w.Qty) || 0)); });
+      var batchId = old[0].BatchID || ('WB' + nextSeq_('WITHDRAW_BATCH', 5));
+      var photos = JSON.stringify(cleanPhotoIds_(payload.photoFileIds));
+      var rows = lines.map(function (l, i) {
+        var line = ' (บรรทัดที่ ' + (i + 1) + ')';
+        var item = stockById[l.itemId];
+        if (!item || stockTypeOf_(item) !== 'medicine') throw ValidationError_('กรุณาเลือกยาจากรายการสต๊อกยา' + line);
+        var qty = requireNumber_(l.qty, 'จำนวน' + line, { min: 0 });
+        if (!qty) throw ValidationError_('จำนวนต้องมากกว่า 0' + line);
+        take[item.ItemID] = round2_((take[item.ItemID] || 0) + qty);
+        var base = null;
+        for (var k = 0; k < pool.length; k++) if (pool[k].ItemID === item.ItemID) { base = pool.splice(k, 1)[0]; break; }
+        var cost = base ? Number(base.UnitCost) || 0 : stockUnitCost_(item); // a kept line keeps the cost it was taken at
+        return Object.assign({}, base || {}, {
+          WithdrawID: base ? base.WithdrawID : '', BatchID: batchId, RecordID: rid,
+          Date: payload.date, PatientID: old[0].PatientID, PatientName: old[0].PatientName, Phone: old[0].Phone,
+          SalesID: sales.SalesID, SalesName: sales.Name, ItemID: item.ItemID, ItemName: item.Name,
+          Qty: qty, UnitCost: cost, Amount: round2_(qty * cost), Note: payload.note || '', PhotoFileIds: photos,
+          CreatedBy: base ? base.CreatedBy : session.username, CreatedAt: base ? base.CreatedAt : now
+        });
+      });
+      applyStockEffects_(session, give, take, 'แก้ไขจัดยา-เบิกยา · ' + old[0].PatientName + ' · ' + sales.Name, 'withdraw');
+      var fresh = rows.filter(function (r) { return !r.WithdrawID; });
+      var newIds = nextSeqBlock_('WITHDRAW', fresh.length, 5);
+      fresh.forEach(function (r, i) { r.WithdrawID = 'WD' + newIds[i]; });
+      rows.filter(function (r) { return r._row; }).forEach(function (r) { updateRowByIndex_(sheet, CONFIG.HEADERS.MedWithdrawals, r._row, r); });
+      pool.map(function (w) { return w._row; }).sort(function (a, b) { return b - a; }).forEach(function (n) { deleteRowByIndex_(sheet, n); });
+      if (fresh.length) appendRows_(sheet, CONFIG.HEADERS.MedWithdrawals, fresh.map(function (r) { var o = Object.assign({}, r); delete o._row; return o; }));
+
+      if (rec) {
+        // รายการยาจากใบเบิก: other saves' lines stay; this save's become the edited lines (used = dispensed, as a new save).
+        var byId = {};
+        recItems.forEach(function (l) { byId[l.withdrawId] = l; });
+        var mineOut = rows.map(function (r) {
+          var was = byId[r.WithdrawID];
+          return was && Number(was.qtyDispensed) === r.Qty ? was : { withdrawId: r.WithdrawID, itemId: r.ItemID, name: r.ItemName, qtyDispensed: r.Qty, qtyUsed: r.Qty, qtyDeposit: 0, expiry: '' };
+        });
+        var others = recItems.filter(function (l) { return !want[l.withdrawId]; });
+        var upd = Object.assign({}, rec, { WithdrawJSON: JSON.stringify(others.concat(mineOut)), UpdatedAt: now });
+        if (visitStatusOf_(rec) === 'dispensed') {
+          if (dateStr_(rec.Date) === dateStr_(old[0].Date)) upd.Date = payload.date;
+          if (rec.SalesID === old[0].SalesID && sales.SalesID !== rec.SalesID) {
+            var pct = Number(sales.CommissionRate) || 0;
+            upd.SalesID = sales.SalesID; upd.SalesName = sales.Name; upd.SalesCommissionPct = pct;
+            upd.SalesShare = round2_(((Number(rec.Amount) || 0) + (isTrue_(rec.UseCanula) ? Number(rec.CanulaAmount) || 0 : 0)) * pct / 100);
+          }
+        }
+        updateRowByIndex_(recSheet, CONFIG.HEADERS.Records, rec._row, upd);
+        if (dateStr_(rec.Date) !== dateStr_(upd.Date)) recomputeRecordDoctors_(rec, upd);
         bumpDashboardCacheVersion_();
       }
-      writeAudit_(session, 'DELETE', 'MedWithdrawal', id, row.PatientName + ' ' + row.ItemName);
-      return { ok: true };
+      writeAudit_(session, 'UPDATE', 'MedWithdrawal', rows.map(function (r) { return r.WithdrawID; }).join(','), old[0].PatientName + ' ' + rows.map(function (r) { return r.ItemName + ' x' + r.Qty; }).join(', '));
+      return { ok: true, data: { ids: rows.map(function (r) { return r.WithdrawID; }), recordId: rid } };
     } finally {
       lock.releaseLock();
     }
@@ -6774,10 +6971,11 @@ function sendLineDailySummary(token, dateStr) {
     var summary = computeDailySummaryDetail_(date);
     var clinicName = getClinicName_();
     var message = buildLineSummaryMessage_(summary, clinicName);
+    // The day's stock changes (when there are any) go first, the daily summary last.
     var messages = [message];
     try {
       var moves = dayStockMoves_(date);
-      if (moves.length) messages.push(buildStockChangeMessage_({ title: 'สต๊อกที่มีการเปลี่ยนแปลงวันนี้', sub: 'รับ = ตรวจรับใบสั่งซื้อ · ใช้ = การรักษา/จัดยา · ปรับ = ปรับ/อัพเดตสต๊อก', date: date, moves: moves }, clinicName));
+      if (moves.length) messages.unshift(buildStockChangeMessage_({ title: 'สต๊อกที่มีการเปลี่ยนแปลงวันนี้', sub: 'รับ = ตรวจรับใบสั่งซื้อ · ใช้ = การรักษา/จัดยา · ปรับ = ปรับ/อัพเดตสต๊อก', date: date, moves: moves }, clinicName));
     } catch (e) { console.error('stock-change message: ' + e); }
 
     // LINE's multicast endpoint accepts up to 500 user ids in a single
@@ -6792,7 +6990,7 @@ function sendLineDailySummary(token, dateStr) {
     writeAudit_(session, 'LINE_PUSH', 'Summary', date, 'to ' + targetIds.length + ' admin(s): ' + targetNames.join(', '));
     return {
       ok: true,
-      message: 'ส่งสรุปยอดประจำวัน' + (messages.length > 1 ? ' และสต๊อกที่มีการเปลี่ยนแปลง' : '') + 'ไปยัง LINE เรียบร้อยแล้ว (' + targetIds.length + ' คน: ' + targetNames.join(', ') + ')',
+      message: 'ส่ง' + (messages.length > 1 ? 'สต๊อกที่มีการเปลี่ยนแปลง และ' : '') + 'สรุปยอดประจำวันไปยัง LINE เรียบร้อยแล้ว (' + targetIds.length + ' คน: ' + targetNames.join(', ') + ')',
       recipientCount: targetIds.length,
       recipientNames: targetNames
     };

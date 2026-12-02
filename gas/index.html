@@ -898,7 +898,8 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
     // Flow: ข้อมูลคนไข้ > จัดยา-เบิกยา (จัดยาแล้ว) > รอพบแพทย์ > รอชำระเงิน > เสร็จสิ้น — moved on the ระหว่างดำเนินการ board or from the lists.
     { id: 'patients', label: 'ข้อมูลคนไข้', icon: 'groups', sub: 'ฐานข้อมูลลูกค้า เลข HN และประวัติการรักษา' },
     { id: 'withdraw', label: 'จัดยา-เบิกยา', icon: 'medication', sub: 'จัดยาและเบิกยาจากสต๊อกให้คนไข้ ก่อนบันทึกการรักษา' },
-    { id: 'board', label: 'ระหว่างดำเนินการ', icon: 'view_kanban', sub: 'คิวของวันนี้: จัดยาแล้ว → รอพบแพทย์ → รอชำระเงิน → เสร็จสิ้น' },
+    // Hidden for now (hidden: true): status moves happen in the record form's สถานะหลังบันทึก and the records' จัดการ menu.
+    { id: 'board', label: 'ระหว่างดำเนินการ', icon: 'view_kanban', sub: 'คิวของวันนี้: จัดยาแล้ว → รอพบแพทย์ → รอชำระเงิน → เสร็จสิ้น', hidden: true },
     { id: 'records', label: 'บันทึกการรักษา', icon: 'medical_services', sub: 'บันทึกเวชภัณฑ์ หัตถการ ยา รายการอื่นๆ และชำระเงิน' },
     { id: 'deposits', label: 'รายการยาฝาก', icon: 'vaccines', sub: 'ยาฝากของคนไข้ จำนวนคงเหลือ และวันหมดอายุ' },
     // Both open the รายงาน screen ('reports'), each on its own tab.
@@ -912,7 +913,8 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
   ];
   // Sidebar zones, separated by a thin line: [Dashboard, คนไข้] [จัดยา, ระหว่างดำเนินการ, บันทึกการรักษา] [รายการยาฝาก, รายงาน] [สินค้า, จัดซื้อ, โปรโมชัน] [ตั้งค่า]
   var NAV_ZONE = { dash: 1, patients: 1, withdraw: 2, board: 2, records: 2, deposits: 3, 'report-daily': 3, 'report-sales': 3, stock: 4, pcheck: 4, expense: 4, promotions: 4, settings: 5 };
-  function allowedNav() { return NAV.filter(function (n) { return isAdmin() || !n.adminOnly; }); }
+  function allowedNav() { return NAV.filter(function (n) { return !n.hidden && (isAdmin() || !n.adminOnly); }); }
+  function navShown(id) { return allowedNav().some(function (n) { return n.id === id; }); }
 
   var state = {
     screen: 'login', loginError: '', loginBusy: false,
@@ -920,6 +922,9 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
     // Suggestion caches (patient/stock autocomplete) — loaded once on first
     // app load and only re-fetched after a save/delete touches that entity.
     suggestCache: { patients: null, stock: null },
+    // The stamp the server gave each list (getBootData / getMasterData / list*Lite): sent back, an unchanged list is not resent.
+    dataV: { master: '', patients: '', stock: '' },
+    pendingWd: null, // a จัดยา held up to a minute so its บันทึกการรักษา can go with it (holdWithdrawal)
     modal: null, draft: null, portal: null,
     dash: { data: null, from: (todayStr()).slice(0, 8) + '01', to: todayStr(), sort: { col: 'key', dir: 'desc' } },
     // Round 15 item 4: "searchSuggest"/"orderSearchSuggest" hold the current
@@ -1330,7 +1335,59 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
     });
   }
 
-  function afterLogin() {
+  /* ---- Lists kept in the browser. Master data (doctors / sales / procedures / promotions / clinic info, + the logo) and the
+   * stock list carry no patient data, so they are kept in localStorage with the stamp the server gave them: a start-up
+   * sends the stamps and an unchanged list is not sent again (getBootData answers {same: true}). The patients list stays in
+   * memory only (patient data — as the screens' lists, see swrStore); it comes in the same start-up request. Dropped at
+   * logout and when another user logs in. ---- */
+  var DATA_KEY = 'valin_data';
+  function loadLocalData() {
+    try {
+      var o = JSON.parse(localStorage.getItem(DATA_KEY) || 'null');
+      if (!o || !session.user || o.user !== session.user.username) return;
+      if (o.master && o.master.data) { state.master = o.master.data; state.dataV.master = o.master.v || ''; }
+      if (o.stock && o.stock.data) { state.suggestCache.stock = o.stock.data; state.dataV.stock = o.stock.v || ''; }
+    } catch (e) { /* unreadable: the server sends everything */ }
+  }
+  function saveLocalData() {
+    try {
+      localStorage.setItem(DATA_KEY, JSON.stringify({
+        user: session.user && session.user.username,
+        master: state.master && state.dataV.master ? { v: state.dataV.master, data: state.master } : null,
+        stock: state.suggestCache.stock && state.dataV.stock ? { v: state.dataV.stock, data: state.suggestCache.stock } : null
+      }));
+    } catch (e) { /* full / blocked: next start-up downloads them again */ }
+  }
+  /** The stamps to send: only for lists actually held. */
+  function haveV(name) { var held = name === 'master' ? state.master : state.suggestCache[name]; return held ? state.dataV[name] || '' : ''; }
+  /** Takes one list part of a server answer ({data, v} | {same, v}); true when the list changed. */
+  function applyDataPart(name, part) {
+    if (!part || !part.ok) return false;
+    state.dataV[name] = part.v || '';
+    if (part.same) return false;
+    if (name === 'master') {
+      // Keep the already-fetched logo when the logo file hasn't changed.
+      var old = state.master || {};
+      state.master = part.data;
+      if (old.logoUrl && old.clinicInfo && part.data.clinicInfo && old.clinicInfo.logoFileId === part.data.clinicInfo.logoFileId) state.master.logoUrl = old.logoUrl;
+    } else state.suggestCache[name] = part.data;
+    return true;
+  }
+  function applyBootData(res) {
+    applyDataPart('master', res.master); applyDataPart('patients', res.patients); applyDataPart('stock', res.stock);
+    saveLocalData();
+  }
+  /** Clinic logo (Settings > ข้อมูลบริษัท) in the sidebar — fetched only when the kept one is missing or for another file. */
+  function loadLogo() {
+    var info = state.master && state.master.clinicInfo;
+    if (!info || !info.logoFileId || state.master.logoUrl) return;
+    call('getPhotoUrl', session.token, info.logoFileId, gsOpts({ quiet: true })).then(function (r) {
+      if (!state.master) return;
+      state.master.logoUrl = r.data; saveLocalData(); render();
+    });
+  }
+  /** booted: getBootData already answered (start-up with a kept session); after a login it is asked here. */
+  function afterLogin(booted) {
     // Round 18 item 2: Dashboard is now admin-only (see NAV's `adminOnly`
     // flags) — a staff session can't land on a screen its own sidebar never
     // shows a button for, so it lands on the first screen it IS allowed to
@@ -1340,29 +1397,25 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
     state.screen = isAdmin() ? 'dash' : allowedNav()[0].id;
     // บันทึกการรักษา opens on the doctor's list for staff (พบแพทย์), on everything for admin.
     state.records.visitStatus = isAdmin() ? '' : 'with_doctor';
-    call('getMasterData', session.token, gsOpts({ quiet: true })).then(function (res) {
-      if (res.ok) state.master = res.data;
+    var start = function () {
       render();
       pollQueueAlerts();
       loadPurchaseChecks(); // the เช็ครายการจัดซื้อ badge: how many POs wait to be checked
       if (state.screen === 'dash') loadDash();
-      // Clinic logo (Settings > ข้อมูลบริษัท) shows in the sidebar brand
-      // mark once fetched — fire-and-render separately so it never blocks
-      // the rest of the app from painting.
-      if (res.ok && res.data.clinicInfo && res.data.clinicInfo.logoFileId) {
-        call('getPhotoUrl', session.token, res.data.clinicInfo.logoFileId, gsOpts({ quiet: true })).then(function (r) {
-          state.master.logoUrl = r.data; render();
-        });
-      }
+      loadLogo();
+      sendStoredHeldWd(); // a จัดยา still held when the page went
+    };
+    if (booted) { start(); return; }
+    // After a login: master data + the patient / stock lists in one request (the dropdown/suggestion caches are then only
+    // re-fetched when that data changes).
+    loadLocalData();
+    call('getBootData', session.token, { master: haveV('master'), patients: haveV('patients'), stock: haveV('stock') }, gsOpts({ quiet: true })).then(function (res) {
+      applyBootData(res); start();
     }, function () { render(); });
-    // Seed the dropdown/suggestion caches once on first load; they're only
-    // re-fetched later when the underlying patient/stock data changes.
-    refreshPatientsSuggestCache();
-    refreshStockSuggestCache();
   }
   function refreshPatientsSuggestCache() {
-    return call('listAllPatientsLite', session.token, gsOpts({ quiet: true })).then(function (res) {
-      if (res.ok) { state.suggestCache.patients = res.data; render(); }
+    return call('listAllPatientsLite', session.token, haveV('patients'), gsOpts({ quiet: true })).then(function (res) {
+      if (applyDataPart('patients', res)) render();
     });
   }
   /** Round 15 item 1.2: "ชื่อเล่น" suffix — e.g. " (แนน)" — for a patientId,
@@ -1374,17 +1427,21 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
     return (p && p.nickname) ? ' <span style="color:var(--muted);font-weight:400">(' + esc(p.nickname) + ')</span>' : '';
   }
   function refreshStockSuggestCache() {
-    return call('listAllStockLite', session.token, gsOpts({ quiet: true })).then(function (res) {
-      if (res.ok) state.suggestCache.stock = res.data;
+    return call('listAllStockLite', session.token, haveV('stock'), gsOpts({ quiet: true })).then(function (res) {
+      if (applyDataPart('stock', res)) saveLocalData();
     });
   }
 
   function doLogout() {
-    call('logout', session.token, gsOpts({ quiet: true })).then(resetToLogin, resetToLogin);
+    var out = function () {
+      try { localStorage.removeItem(DATA_KEY); } catch (e) { /* ignore */ } // the next person starts clean
+      call('logout', session.token, gsOpts({ quiet: true })).then(resetToLogin, resetToLogin);
+    };
+    flushPendingWd().then(out, out); // a held จัดยา goes first (if it cannot, it stays kept and goes at the next start-up)
   }
   function resetToLogin() {
     clearSession();
-    state.screen = 'login'; state.master = null;
+    state.screen = 'login'; state.master = null; state.dataV = { master: '', patients: '', stock: '' };
     swrClear(); state.suggestCache.patients = null; state.suggestCache.stock = null; // nothing of this session's data stays in memory
     state.pcheck.list = null; state.pcheck.pending = 0;
     render();
@@ -1397,7 +1454,7 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
     // staff session can never end up on a hidden screen no matter what
     // triggers the nav change.
     var target = NAV.filter(function (n) { return n.id === screenId; })[0];
-    if (target && target.adminOnly && !isAdmin()) return;
+    if (target && ((target.adminOnly && !isAdmin()) || target.hidden)) return;
     if (target && target.screen) { // a รายงาน menu: same screen, its own tab
       if (state.report.tab !== target.tab) { state.report.tab = target.tab; state.report.data = null; state.report.page = 1; }
       screenId = target.screen;
@@ -1442,7 +1499,11 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
     state.draft = draft || {};
     render();
   }
-  function closeModal() { state.modal = null; state.draft = null; closePortal(); render(); }
+  function closeModal() {
+    var held = state.draft && state.draft._heldWd;
+    state.modal = null; state.draft = null; closePortal(); render();
+    if (held && state.pendingWd === held) flushPendingWd(); // a held จัดยา's record form closed unsaved: the จัดยา goes alone
+  }
 
   function modalTemplate() {
     if (!state.modal) return '';
@@ -1544,9 +1605,36 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
       return { value: s.id, label: s.name, sub: left > 0 ? 'คงเหลือ ' + qtyText(left, s) : 'หมด', subWarn: left <= 0 };
     });
   }
+  /** รายการหัตถการ search: active procedures matching name / หมวดหมู่ (all of them while the box is empty or holds an exact name). */
+  function procedurePickOptions(q) {
+    var items = state.master.procedures || [], ql = String(q || '').trim().toLowerCase();
+    var exact = items.some(function (p) { return String(p.name).toLowerCase() === ql; });
+    return items.filter(function (p) { return !ql || exact || (p.name + ' ' + (p.category || '')).toLowerCase().indexOf(ql) > -1; }).map(function (p) {
+      return { value: p.id, label: p.name, sub: (p.category ? p.category + ' · ' : '') + money(p.price) };
+    });
+  }
+  /** A หัตถการ picked for line i: denormalize name/price onto the line; a different หัตถการ (or an empty amount) takes its
+   *  price as the amount, re-picking the same one keeps an amount that was typed. */
+  function pickProcedure(i, id) {
+    var procLine = state.draft && state.draft.procedureItems[i];
+    var proc = (state.master.procedures || []).filter(function (p) { return p.id === id; })[0];
+    if (!procLine || !proc) return;
+    var changed = procLine.procId !== proc.id;
+    procLine.procId = proc.id; procLine.name = proc.name; procLine.price = proc.price;
+    if (changed || !procLine.amount) procLine.amount = proc.price;
+    render();
+    updateRecordPreview();
+    closePortal(); // the render puts focus back on the box, which would reopen the list
+  }
   function openMedPicker(el) {
     if (!el || !el.id) return;
     var type = el.getAttribute('data-med-pick');
+    if (type === 'procedure') {
+      var procIdx = Number(el.getAttribute('data-proc-idx'));
+      var curLine = state.draft && state.draft.procedureItems[procIdx];
+      openPortal(el.id, procedurePickOptions(el.value), function (id) { pickProcedure(procIdx, id); }, curLine ? curLine.procId : null);
+      return;
+    }
     openPortal(el.id, medPickOptions(type, el.value), function (id) {
       var item = stockItemsOfType(type).filter(function (s) { return s.id === id; })[0];
       var input = document.getElementById(el.id);
@@ -3089,9 +3177,10 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
     if (state.modal && state.modal.type === 'record') {
       if (state.draft.patientId !== state.draft._origPatientId) state.draft.depositUseItems = state.draft.useDepositUse ? [NEW_LINE.depositUseItems()] : [];
       // จัดยา-เบิกยา lines belong to one patient too.
-      if (p.id !== prevPatientId) state.draft.withdrawItems = [];
+      // (A held จัดยา is not saved yet: its lines go with the patient picked here — see saveWithdrawalAndRecord.)
+      if (p.id !== prevPatientId && !state.draft._heldWd) state.draft.withdrawItems = [];
       loadDraftDeposits();
-      loadDraftPendingWithdrawals(!state.draft.id && p.id !== prevPatientId);
+      if (!state.draft._heldWd) loadDraftPendingWithdrawals(!state.draft.id && p.id !== prevPatientId);
     }
     render();
   }
@@ -3675,13 +3764,11 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
     // procedure is no longer active keeps its own option; a pre-หัตถการ record's
     // single amount shows as a fixed "(รายการเดิม)" line.
     var procedureRows = d.procedureItems.map(function (pr, i) {
-      var opts = [{ value: '', label: '— เลือกหัตถการ —' }].concat((state.master.procedures || []).map(function (x) {
-        return { value: x.id, label: (x.category ? x.category + ' · ' : '') + x.name + ' (' + money(x.price) + ')' };
-      }));
-      if (pr.procId && !opts.some(function (o) { return o.value === pr.procId; })) opts.push({ value: pr.procId, label: pr.name });
+      // Typed search box (data-med-pick="procedure", see openMedPicker): shows every active หัตถการ on focus,
+      // narrows by name / หมวดหมู่ while typing; picking runs pickProcedure. Not bound — the line keeps procId.
       var left = !pr.procId && pr.name
         ? '<div style="font-size:13px;font-weight:600;display:flex;align-items:center;height:100%">' + esc(pr.name) + '</div>'
-        : bindSelect('procedureItems.' + i + '.procId', opts);
+        : '<input type="text" id="procPick' + i + '" data-med-pick="procedure" data-proc-idx="' + i + '" autocomplete="off" placeholder="พิมพ์ค้นหาหัตถการ" value="' + esc(pr.name || '') + '" style="' + inputStyle + '">';
       // Once a หัตถการ is chosen, its รายละเอียด is typed on its own line underneath.
       var detailRow = !(pr.procId || pr.name) ? '' :
         '<div style="margin:-2px 0 10px"><input type="text" maxlength="500" data-bind="procedureItems.' + i + '.detail" value="' + esc(pr.detail || '') + '" placeholder="รายละเอียดของ ' + esc(pr.name || 'หัตถการ') + ' (เช่น ตำแหน่ง / ปริมาณ)" style="' + inputStyle + '"></div>';
@@ -3911,7 +3998,7 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
     }).join('');
 
     var header = '<div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:16px">' +
-        '<div><div style="font-size:16px;font-weight:700">' + esc(!d.id ? 'บันทึกการรักษาใหม่' : (visitStatusKey(d.visitStatus) === 'waiting_payment' || visitStatusKey(d.visitStatus) === 'completed' ? 'แก้ไขบันทึกการรักษา' : 'สร้างบันทึกการรักษา')) + '</div>' +
+        '<div><div style="font-size:16px;font-weight:700">' + esc(!d.id && !d._heldWd ? 'บันทึกการรักษาใหม่' : (visitStatusKey(d.visitStatus) === 'waiting_payment' || visitStatusKey(d.visitStatus) === 'completed' ? 'แก้ไขบันทึกการรักษา' : 'สร้างบันทึกการรักษา')) + '</div>' +
         '<div style="font-size:12px;color:var(--muted);margin-top:4px;display:flex;gap:6px;align-items:center">' + (d.status === 'cancelled' ? statusBadge(d.status) : '') + visitStatusBadge(d.visitStatus, d) + (d.receiptNo ? 'เลขที่ใบเสร็จ ' + esc(d.receiptNo) : 'ยังไม่ออกใบเสร็จ') + '</div></div>' +
         '<button data-action="close-modal" style="border:none;background:none;cursor:pointer"><span class="ms">close</span></button></div>';
 
@@ -4043,17 +4130,19 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
     ['chargedMedItems', 'oralMedItems'].forEach(function (k) {
       payload[k] = (payload[k] || []).map(function (l) { var p = linePack(l); return Object.assign({}, l, { packSize: p.size, packUnit: p.unit, smallPrice: p.size > 1 && l.smallPrice != null ? l.smallPrice : '' }); });
     });
-    call('saveRecord', session.token, payload).then(function (res) {
-      if (complete && res.data && state.notify.known) state.notify.known[res.data.id] = true; // our own move to รอชำระเงิน is not news to us
-      toast('success', 'บันทึกข้อมูลการรักษาแล้ว'); closeModal(); refreshStockSuggestCache();
-      // Round 12 item 1.3: refresh whichever Records view is on screen — the
-      // table load above alone left a stale calendar (state.records.calData)
-      // when the modal was opened from calendar view, since loadRecords()
-      // only refetches the table's listRecords data.
-      afterRecordWrite();
-      if (onScreen('stock') && state.stock.list) loadStock();
-      if (thenPay && res.data) openPaymentModal(res.data);
-    });
+    if (state.draft._heldWd) { saveHeldRecord(state.draft._heldWd, payload, thenPay, complete); return; } // its จัดยา goes with it
+    call('saveRecord', session.token, payload).then(function (res) { recordSaved(res.data, thenPay, complete); });
+  }
+  function recordSaved(data, thenPay, complete) {
+    if (complete && data && state.notify.known) state.notify.known[data.id] = true; // our own move to รอชำระเงิน is not news to us
+    toast('success', 'บันทึกข้อมูลการรักษาแล้ว'); closeModal(); refreshStockSuggestCache();
+    // Round 12 item 1.3: refresh whichever Records view is on screen — the
+    // table load above alone left a stale calendar (state.records.calData)
+    // when the modal was opened from calendar view, since loadRecords()
+    // only refetches the table's listRecords data.
+    afterRecordWrite();
+    if (onScreen('stock') && state.stock.list) loadStock();
+    if (thenPay && data) openPaymentModal(data);
   }
   /** True while that screen is open. Lists fed by other screens' saves reload whenever their screen opens (go()), so a
    * save refreshes only the one on screen — not every list loaded once before. */
@@ -4081,7 +4170,8 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
    * ระหว่างดำเนินการ menu (a number) and a toast — opening the board clears it. The first look after login is only a baseline.
    * There is no timer: the only screen that refreshes by itself is ระหว่างดำเนินการ. */
   function pollQueueAlerts() {
-    if (!session.token || document.hidden) return;
+    if (!session.token || document.hidden || !navShown('board')) return; // its badge sits on the board's menu: no board, no call
+
     call('getQueueAlerts', session.token, gsOpts({ quiet: true })).then(function (res) {
       var list = (res.data && res.data.waitingPayment) || [], N = state.notify;
       var ids = {}; list.forEach(function (x) { ids[x.id] = true; });
@@ -4831,24 +4921,18 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
       state.withdraw.list = res.data; state.withdraw.reloading = false; render();
     });
   }
-  /** The จัดการ menu of a withdrawal group: go to its record (or start one), and (admin) delete a line. */
+  /** A save can still be changed while its record has not reached รอชำระเงิน (the server also refuses ยาฝาก lines). */
+  function wdGroupEditable(g) { return g.lines.every(function (w) { return w.recordStatus === 'dispensed' || w.recordStatus === 'waiting_doctor' || w.recordStatus === 'with_doctor'; }); }
+  /** The จัดการ menu of a withdrawal group: สร้างบันทึกการรักษา (its record, or a new one), แก้ไข (the จัดยา form), ลบ (admin). */
   function wdGroupActions(g) {
     var acts = [];
-    var firstRec = g.lines[0] && g.lines[0].recordId;
-    if (firstRec && g.lines.every(function (w) { return w.recordId === firstRec; })) visitMoveActions(g.visitStatus, g.visitStatus === 'completed').forEach(function (a) { acts.push(Object.assign({}, a, { value: a.value + ':' + firstRec })); });
-    var openLine = g.lines.filter(function (w) { return w.recordId && w.recordStatus !== 'completed'; })[0];
-    if (openLine && canEditVisit(openLine.recordStatus)) acts.push({ value: 'edit:' + openLine.recordId, label: 'ไปที่บันทึกการรักษา', icon: 'medical_services' });
-    else if (openLine) {
-      // Still จัดยาแล้ว / รอพบแพทย์: write the treatment straight away (first in the menu); its สถานะหลังบันทึก moves the record on.
-      acts.unshift({ value: 'edit:' + openLine.recordId, label: 'สร้างบันทึกการรักษา', icon: 'edit_note' });
-      acts.push({ value: 'view:' + openLine.recordId, label: 'ดูบันทึกการรักษา', icon: 'visibility' });
+    var rec = (g.lines.filter(function (w) { return w.recordId && w.recordStatus !== 'completed'; })[0] || g.lines.filter(function (w) { return w.recordId; })[0] || {}).recordId;
+    if (rec) acts.push({ value: 'edit:' + rec, label: wdGroupEditable(g) ? 'สร้างบันทึกการรักษา' : 'เปิดบันทึกการรักษา', icon: 'edit_note' });
+    else acts.push({ value: 'new', label: 'สร้างบันทึกการรักษา', icon: 'edit_note' });
+    if (wdGroupEditable(g)) {
+      acts.push({ value: 'wd-edit', label: 'แก้ไข', icon: 'edit' });
+      if (isAdmin()) acts.push({ value: 'wd-del', label: 'ลบ', icon: 'delete', danger: true });
     }
-    else if (g.lines.some(function (w) { return !w.recordId; })) acts.push({ value: 'new', label: 'บันทึกการรักษา', icon: 'medical_services' });
-    else if (g.lines[0] && g.lines[0].recordId) acts.push({ value: 'view:' + g.lines[0].recordId, label: 'ดูบันทึกการรักษา', icon: 'visibility' });
-    acts.push({ value: 'photos', label: 'รูปยาที่เบิก' + ((g.photoIds || []).length ? ' (' + g.photoIds.length + ')' : ''), icon: 'photo_camera' });
-    if (isAdmin()) g.lines.filter(function (w) { return w.recordStatus === 'dispensed' || w.recordStatus === 'waiting_doctor'; }).forEach(function (w) {
-      acts.push({ value: 'del:' + w.id, label: 'ลบ ' + w.itemName + ' ×' + w.qty, icon: 'delete', danger: true });
-    });
     return acts;
   }
   function openWithdrawActions(id) {
@@ -4857,12 +4941,10 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
     var triggerId = 'wdAct_' + id;
     if (state.portal && state.portal.triggerId === triggerId) { closePortal(); return; } // second click closes
     openPortal(triggerId, wdGroupActions(g), function (v) {
-      if (v.indexOf('move:') === 0) { var mv = v.split(':'); moveVisit(mv[2], mv[1], g.visitStatus); }
-      else if (v === 'photos') openWdPhotos(g);
-      else if (v === 'new') withdrawToRecord(g.patientId);
+      if (v === 'new') withdrawToRecord(g.patientId);
       else if (v.indexOf('edit:') === 0) editRecordModal(v.slice(5));
-      else if (v.indexOf('view:') === 0) openRecordPanel(v.slice(5));
-      else if (v.indexOf('del:') === 0) deleteWithdrawConfirm(v.slice(4));
+      else if (v === 'wd-edit') editWithdrawModal(g);
+      else if (v === 'wd-del') deleteWithdrawConfirm(g);
     }, null);
   }
   function withdrawTemplate() {
@@ -4905,7 +4987,15 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
         }).join('');
       }).join(''));
     var th = 'padding:10px 12px;white-space:nowrap';
-    return '' +
+    var P = state.pendingWd; // a จัดยา held in the browser (see holdWithdrawal)
+    var held = !P ? '' :
+      '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 14px;margin-bottom:12px;background:var(--amber-soft);border-radius:var(--r-sm);font-size:13px">' +
+        '<span class="ms" style="color:var(--amber-dark)">schedule_send</span>' +
+        '<div style="flex:1;min-width:220px"><b>รอบันทึก</b> · จัดยา ' + esc(P.info.patientName || '') + ' · ' + esc((P.info.lines || []).join(', ')) +
+          '<div style="font-size:11.5px;color:var(--muted)">บันทึกพร้อมบันทึกการรักษา หรือระบบบันทึกให้ภายใน 1 นาที</div></div>' +
+        (P.sending ? '<span class="spin"></span>' : '<button class="btn" data-action="wd-held-record"><span class="ms">edit_note</span> สร้างบันทึกการรักษา</button><button class="btn btn-primary" data-action="wd-held-send">บันทึกเลย</button>') +
+      '</div>';
+    return held +
       '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;align-items:center">' +
         searchScopeBoxHtml('withdraw', '280px') +
         '<button id="ddWdSales" class="btn" data-action="dd-wd-sales">' + esc((wdSalesOptions().filter(function (o) { return o.value === state.withdraw.salesId; })[0] || {}).label || 'เซลล์ทั้งหมด') + ' <span class="ms">expand_more</span></button>' +
@@ -5025,10 +5115,13 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
         '<button class="btn" data-action="remove-withdraw-line" data-arg="' + i + '" style="padding:8px 10px"><span class="ms">close</span></button>' +
       '</div>';
     }).join('');
-    return modalHeader('จัดยา-เบิกยา') +
-      '<div style="margin-bottom:12px">' + searchInputHtml('wdPatientSearch', d._patientQuery, 'ค้นหาคนไข้ หรือพิมพ์ชื่อ (ถ้าไม่พบในรายชื่อ)', 'window.__valin.onPatientSuggestSearch(this.value)') + patientSuggestBox(d._patientSuggest) + '</div>' +
-      (d.patientId ? '<div style="font-size:12px;color:var(--green-dark);margin:-6px 0 10px">เลือก: ' + esc(d.patientName) + ' (' + esc(d.phone) + ')</div>'
-        : (String(d._patientQuery || '').trim() ? '<div style="font-size:12px;color:var(--amber-dark);margin:-6px 0 10px"><span class="ms" style="font-size:15px;vertical-align:middle">person_add</span> ไม่ได้เลือกจากรายชื่อ — บันทึกแล้วระบบสร้างประวัติคนไข้ชื่อ “' + esc(String(d._patientQuery).trim()) + ' ' + PENDING_NAME_TAG + '” ให้ (แก้ไขข้อมูลภายหลังได้)</div>' : '')) +
+    var patientPart = d.editIds // แก้ไข: the patient stays (their record follows the save)
+      ? '<div style="font-size:13px;margin-bottom:12px"><span style="color:var(--muted)">คนไข้:</span> <b>' + esc(d.patientName) + '</b>' + (d.hn ? ' · HN ' + esc(d.hn) : '') + (d.phone ? ' <span style="color:var(--muted)">(' + esc(d.phone) + ')</span>' : '') + '</div>'
+      : '<div style="margin-bottom:12px">' + searchInputHtml('wdPatientSearch', d._patientQuery, 'ค้นหาคนไข้ หรือพิมพ์ชื่อ (ถ้าไม่พบในรายชื่อ)', 'window.__valin.onPatientSuggestSearch(this.value)') + patientSuggestBox(d._patientSuggest) + '</div>' +
+        (d.patientId ? '<div style="font-size:12px;color:var(--green-dark);margin:-6px 0 10px">เลือก: ' + esc(d.patientName) + ' (' + esc(d.phone) + ')</div>'
+          : (String(d._patientQuery || '').trim() ? '<div style="font-size:12px;color:var(--amber-dark);margin:-6px 0 10px"><span class="ms" style="font-size:15px;vertical-align:middle">person_add</span> ไม่ได้เลือกจากรายชื่อ — บันทึกแล้วระบบสร้างประวัติคนไข้ชื่อ “' + esc(String(d._patientQuery).trim()) + ' ' + PENDING_NAME_TAG + '” ให้ (แก้ไขข้อมูลภายหลังได้)</div>' : ''));
+    return modalHeader(d.editIds ? 'แก้ไขจัดยา-เบิกยา' : 'จัดยา-เบิกยา') +
+      patientPart +
       '<div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px">' +
         field('วันที่', bindInput('date', 'date')) + field('ชื่อเซลล์', bindSelect('salesId', salesOpts), true) +
       '</div>' +
@@ -5037,7 +5130,9 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
       '<button class="btn" data-action="add-withdraw-line" style="margin-bottom:12px"><span class="ms">add</span> เพิ่มรายการยา</button>' +
       wdPhotoBlock(d) +
       field('หมายเหตุ', bindTextarea('note', 2)) +
-      '<div style="font-size:11.5px;color:var(--muted);margin-top:-4px">ตัดสต๊อกยาตามจำนวนที่เบิก · ระบบสร้างบันทึกการรักษา (สถานะ จัดยาแล้ว) ให้ไปเพิ่มหัตถการ / รายการอื่นๆ ต่อ</div>' +
+      '<div style="font-size:11.5px;color:var(--muted);margin-top:-4px">' + (d.editIds
+        ? 'สต๊อกปรับตามจำนวนที่เปลี่ยน · รายการยาจากใบเบิกในบันทึกการรักษาของรายการนี้ปรับตาม'
+        : 'ตัดสต๊อกยาตามจำนวนที่เบิก · ระบบสร้างบันทึกการรักษา (สถานะ จัดยาแล้ว) ให้ไปเพิ่มหัตถการ / รายการอื่นๆ ต่อ') + '</div>' +
       saveBtn();
   }
   /** Under a withdraw line: its unit — patched in place while typing (see the input listener). */
@@ -5052,6 +5147,21 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
     var s = stockItemsOfType('medicine').filter(function (x) { return x.name === String(name || '').trim(); })[0];
     return s ? s.id : '';
   }
+  /** แก้ไข from the list's จัดการ menu: the จัดยา form filled with that save (the patient stays; saved by updateMedWithdrawal). */
+  function editWithdrawModal(g) {
+    var lines = g.lines.map(function (w) { var s = medicineStockItem(w.itemId); return { name: s ? s.name : w.itemName, qty: w.qty }; });
+    openModal('medwithdraw', { editIds: g.lines.map(function (w) { return w.id; }), date: g.date, patientId: g.patientId, patientName: g.patientName, phone: g.phone, hn: g.hn,
+      salesId: g.salesId, note: g.note || '', lines: lines, photoIds: (g.photoIds || []).slice(), _patientQuery: g.patientName, _patientSuggest: [] });
+    loadWdPhotoUrls(g.photoIds || []);
+  }
+  /** Lists a จัดยา save (or its edit / delete) changes, refreshed when on screen; the others reload when opened (go()). */
+  function afterWithdrawWrite(data) {
+    refreshStockSuggestCache();
+    if (data && data.newPatientId) refreshPatientsSuggestCache(); // the typed name is now a patient (รออัพเดท)
+    if (onScreen('withdraw')) loadWithdrawals();
+    if (onScreen('stock') && state.stock.list) loadStock();
+    if (onScreen('records')) { loadRecords(); if (state.records.calData) loadCalendar(); }
+  }
   function saveWithdrawModal() {
     var d = state.draft;
     var typedName = d.patientId ? '' : String(d._patientQuery || '').trim();
@@ -5061,31 +5171,162 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
     if (!lines.length) { toast('error', 'กรุณาเลือกยาอย่างน้อย 1 รายการ'); return; }
     var bad = lines.filter(function (l) { return !stockItemIdByName(l.name); })[0];
     if (bad) { toast('error', 'ไม่พบ "' + bad.name + '" ในสต๊อกยา กรุณาเลือกจากรายการ'); return; }
-    call('saveMedWithdrawal', session.token, {
-      date: d.date, patientId: d.patientId, patientName: typedName, salesId: d.salesId, note: d.note, photoFileIds: d.photoIds || [],
-      lines: lines.map(function (l) { return { itemId: stockItemIdByName(l.name), qty: l.qty }; })
-    }).then(function (res) {
-      var recordId = res.data && res.data.recordId;
-      closeModal();
-      refreshStockSuggestCache();
-      if (res.data && res.data.newPatientId) { refreshPatientsSuggestCache(); } // the typed name is now a patient (รออัพเดท)
-      if (onScreen('board')) loadBoard();
-      if (onScreen('withdraw')) loadWithdrawals();
-      if (onScreen('stock') && state.stock.list) loadStock();
-      if (onScreen('records')) loadRecords();
-      if (state.records.calData) loadCalendar();
-      // Next step of the flow: the บันทึกการรักษา this opened (สถานะ จัดยาแล้ว).
-      Swal.fire({ icon: 'success', title: 'บันทึกการเบิกยาแล้ว', text: (typedName ? 'สร้างประวัติคนไข้ “' + typedName + ' ' + PENDING_NAME_TAG + '” ให้แล้ว (แก้ไขได้จากหน้าระหว่างดำเนินการ) · ' : '') + 'สถานะ จัดยาแล้ว — ไปเพิ่มหัตถการ / รายการอื่นๆ ที่บันทึกการรักษาต่อเลยไหม?', showCancelButton: true, confirmButtonText: 'บันทึกการรักษา', cancelButtonText: 'ภายหลัง' }).then(function (r) {
-        if (r.isConfirmed && recordId) editRecordModal(recordId);
+    var payload = { date: d.date, patientId: d.patientId, patientName: typedName, salesId: d.salesId, note: d.note, photoFileIds: d.photoIds || [],
+      lines: lines.map(function (l) { return { itemId: stockItemIdByName(l.name), qty: l.qty }; }) };
+    if (d.editIds) {
+      payload.ids = d.editIds;
+      call('updateMedWithdrawal', session.token, payload).then(function () { closeModal(); toast('success', 'บันทึกการแก้ไขแล้ว'); afterWithdrawWrite(); });
+      return;
+    }
+    payload.clientKey = newClientKey();
+    if (typedName) { // a name not in the list becomes a patient first (the record needs one), so this save goes at once
+      call('saveMedWithdrawal', session.token, payload).then(function (res) {
+        closeModal(); afterWithdrawWrite(res.data);
+        Swal.fire({ icon: 'success', title: 'บันทึกการเบิกยาแล้ว', text: 'สร้างประวัติคนไข้ “' + typedName + ' ' + PENDING_NAME_TAG + '” ให้แล้ว (แก้ไขได้ที่หน้าข้อมูลคนไข้) · สถานะ จัดยาแล้ว — ไปเพิ่มหัตถการ / รายการอื่นๆ ที่บันทึกการรักษาต่อเลยไหม?', showCancelButton: true, confirmButtonText: 'บันทึกการรักษา', cancelButtonText: 'ภายหลัง' }).then(function (r) {
+          if (r.isConfirmed && res.data && res.data.recordId) editRecordModal(res.data.recordId);
+        });
       });
+      return;
+    }
+    var sales = (state.master.sales || []).filter(function (x) { return x.id === d.salesId; })[0];
+    var p = holdWithdrawal(payload, {
+      patientName: d.patientName, phone: d.phone || '', salesName: sales ? sales.name : '',
+      lines: lines.map(function (l) { return String(l.name).trim() + ' ×' + l.qty; }), names: lines.map(function (l) { return String(l.name).trim(); })
+    });
+    closeModal();
+    // Next step of the flow: the บันทึกการรักษา (สถานะ จัดยาแล้ว) — opened from the held save, sent together with it.
+    Swal.fire({ icon: 'success', title: 'จัดยาแล้ว', text: 'ไปเพิ่มหัตถการ / รายการอื่นๆ ที่บันทึกการรักษาต่อเลยไหม? การจัดยาจะบันทึกพร้อมบันทึกการรักษา (ถ้าไม่ทำต่อ ระบบบันทึกการจัดยาให้ภายใน 1 นาที)', showCancelButton: true, confirmButtonText: 'บันทึกการรักษา', cancelButtonText: 'ภายหลัง' }).then(function (r) {
+      if (r.isConfirmed) openRecordFromHeld(p);
+      else if (state.pendingWd === p) flushPendingWd();
     });
   }
-  function deleteWithdrawConfirm(id) {
-    Swal.fire({ icon: 'warning', title: 'ลบรายการเบิกยานี้?', text: 'จำนวนยาจะถูกคืนเข้าสต๊อก', showCancelButton: true, confirmButtonText: 'ลบ', cancelButtonText: 'ยกเลิก', confirmButtonColor: '#C08585' }).then(function (r) {
+
+  /* ---- จัดยา held for a minute (WD_HOLD_MS). บันทึก on the จัดยา form keeps the save in the browser — and in localStorage,
+   * in case the page goes — so สร้างบันทึกการรักษา right after opens the record form from it with no server round trip, and
+   * saving that form sends both in one request (saveWithdrawalAndRecord). Otherwise it is sent alone when the minute is up,
+   * when that record form is closed unsaved, on บันทึกเลย, at logout, or at the next start-up. The clientKey makes a resend
+   * after a lost answer harmless (the server answers it from cache instead of saving again). ---- */
+  var WD_HOLD_MS = 60000, WD_HELD_KEY = 'valin_pending_wd';
+  function newClientKey() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 10); }
+  function storeHeldWd() {
+    try {
+      var p = state.pendingWd;
+      if (p) localStorage.setItem(WD_HELD_KEY, JSON.stringify({ payload: p.payload, info: p.info, at: p.at }));
+      else localStorage.removeItem(WD_HELD_KEY);
+    } catch (e) { /* storage blocked: held in memory only */ }
+  }
+  function holdWithdrawal(payload, info) {
+    if (state.pendingWd && !state.pendingWd.sending) flushPendingWd(); // one held at a time: the older one goes now
+    var p = { payload: payload, info: info, at: Date.now() };
+    state.pendingWd = p; storeHeldWd();
+    p.timer = setTimeout(function () { heldTimeUp(p); }, WD_HOLD_MS);
+    render();
+    return p;
+  }
+  function heldFormOpen(p) { return !!(state.modal && state.modal.type === 'record' && state.draft && state.draft._heldWd === p); }
+  function heldTimeUp(p) {
+    if (state.pendingWd !== p || heldFormOpen(p)) return; // its record form is open: saving that sends it (closing it does too)
+    flushPendingWd();
+  }
+  /** After a start-up / login: a จัดยา held when the page went is sent now. */
+  function sendStoredHeldWd() {
+    if (state.pendingWd) return;
+    var o = null;
+    try { o = JSON.parse(localStorage.getItem(WD_HELD_KEY) || 'null'); } catch (e) { o = null; }
+    if (!o || !o.payload) return;
+    state.pendingWd = { payload: o.payload, info: o.info || { patientName: '', lines: [] }, at: o.at || Date.now() };
+    flushPendingWd();
+  }
+  /** Sends the held จัดยา alone; resolves to its {ids, recordId} (null if refused, or not answered and still held). */
+  function flushPendingWd() {
+    var p = state.pendingWd;
+    if (!p) return Promise.resolve(null);
+    if (p.sending) return p.sending;
+    clearTimeout(p.timer);
+    p.sending = call('saveMedWithdrawal', session.token, p.payload, gsOpts({ quiet: true })).then(function (res) {
+      p.result = res.data; p.sending = null;
+      if (state.pendingWd === p) { state.pendingWd = null; storeHeldWd(); }
+      afterWithdrawWrite(res.data);
+      toast('success', 'บันทึกการจัดยา ' + (p.info.patientName || '') + ' แล้ว');
+      return res.data;
+    }, function (err) {
+      p.sending = null;
+      if (err && err.serverResult) { // refused (stock, a deleted item…): nothing was saved — say what, and let it go
+        if (state.pendingWd === p) { state.pendingWd = null; storeHeldWd(); render(); }
+        Swal.fire({ icon: 'error', title: 'บันทึกการจัดยาไม่สำเร็จ', html: esc(p.info.patientName || '') + '<div style="margin:8px 0;font-size:13px">' + (p.info.lines || []).map(esc).join('<br>') + '</div>' + esc(err.message) + '<br>กรุณาจัดยาใหม่อีกครั้ง' });
+        return null;
+      }
+      toast('error', 'ยังบันทึกการจัดยาไม่ได้ (เซิร์ฟเวอร์ไม่ตอบ) — จะลองใหม่ใน 1 นาที');
+      if (state.pendingWd === p) p.timer = setTimeout(function () { heldTimeUp(p); }, WD_HOLD_MS);
+      render();
+      return null;
+    });
+    render();
+    return p.sending;
+  }
+  /** สร้างบันทึกการรักษา for a held จัดยา: straight from the browser while still held; once sent, the record it opened. */
+  function openRecordFromHeld(p) {
+    if (!p) return;
+    if (state.pendingWd === p && !p.sending) { openHeldRecordModal(p); return; }
+    (p.sending || Promise.resolve(p.result)).then(function (data) { data = data || p.result; if (data && data.recordId) editRecordModal(data.recordId); });
+  }
+  /** The record form as getRecord would give it for the record this จัดยา opens (สถานะ จัดยาแล้ว), its lines named 'pending:i'. */
+  function openHeldRecordModal(p) {
+    var w = p.payload, info = p.info;
+    state.records.opdPhotoUrl = null;
+    var d = Object.assign({
+      date: w.date, patientId: w.patientId, patientName: info.patientName, phone: info.phone, patientNickname: '',
+      serviceCategory: '', detail: '', salesId: w.salesId, useCanula: false, canulaAmount: 0,
+      amount: 0, otherAmount: 0, status: 'unpaid', visitStatus: 'dispensed', note: '', receiptNo: '', opdImageFileId: '', stockApplied: true
+    }, emptyLineItemGroups());
+    d.withdrawItems = w.lines.map(function (l, i) {
+      var s = medicineStockItem(l.itemId), qty = Number(l.qty) || 0;
+      return { withdrawId: 'pending:' + i, itemId: l.itemId, name: s ? s.name : (info.names || [])[i] || '', qtyDispensed: qty, qtyUsed: qty, qtyDeposit: 0, expiry: '' };
+    });
+    d.useWithdraw = true;
+    d._patientQuery = info.patientName; d._patientSuggest = []; d._origPatientId = w.patientId; d._pendingWd = []; d._heldWd = p;
+    openModal('record', d);
+    loadDraftDeposits();
+  }
+  /** The record form of a held จัดยา, saved: both go in one request. */
+  function saveHeldRecord(p, payload, thenPay, complete) {
+    if (p.sending) return; // already on its way (บันทึก pressed twice / the minute just ran out): its answer decides
+    if (state.pendingWd !== p) { heldDraftToRecord(p); saveRecordModal(thenPay); return; } // sent alone meanwhile: save as that record
+    clearTimeout(p.timer);
+    p.sending = call('saveWithdrawalAndRecord', session.token, p.payload, payload).then(function (res) {
+      var d = res.data || {};
+      p.result = d.withdrawal; p.sending = null;
+      if (state.pendingWd === p) { state.pendingWd = null; storeHeldWd(); }
+      if (d.record) { recordSaved(d.record, thenPay, complete); return; } // it refreshes the stock list and the lists on screen
+      // จัดยา saved, the record refused: the form stays open as that record — fix and บันทึก again.
+      afterWithdrawWrite(d.withdrawal);
+      heldDraftToRecord(p);
+      render();
+      Swal.fire({ icon: 'warning', title: 'บันทึกการจัดยาแล้ว แต่บันทึกการรักษายังไม่สำเร็จ', text: d.recordError + ' — แก้ไขแล้วกดบันทึกอีกครั้ง' });
+    }, function (err) {
+      p.sending = null;
+      if (!(err && err.serverResult) && state.pendingWd === p) toast('error', 'ยังบันทึกไม่ได้ (เซิร์ฟเวอร์ไม่ตอบ) — กดบันทึกอีกครั้ง');
+      // refused (its message was shown): nothing was saved; the form stays open (closing it sends the จัดยา alone)
+      render();
+    });
+    render();
+  }
+  /** Once a held จัดยา is saved, its open record form becomes the saved record (real line ids). */
+  function heldDraftToRecord(p) {
+    var d = state.draft;
+    if (!d || d._heldWd !== p || !p.result) return;
+    d.id = p.result.recordId;
+    d.withdrawItems.forEach(function (l) { var m = /^pending:(\d+)$/.exec(String(l.withdrawId)); if (m) l.withdrawId = p.result.ids[Number(m[1])] || ''; });
+    delete d._heldWd;
+  }
+  /** ลบ from the จัดการ menu: the whole save (every ยา line); the ยา go back into stock and come off its บันทึกการรักษา. */
+  function deleteWithdrawConfirm(g) {
+    var items = g.lines.map(function (w) { return esc(w.itemName) + ' ×' + esc(w.qty); }).join('<br>');
+    Swal.fire({ icon: 'warning', title: 'ลบรายการจัดยานี้?', html: esc(g.patientName) + ' · ' + esc(g.date) + '<div style="margin:8px 0;font-size:13px">' + items + '</div>จำนวนยาจะถูกคืนเข้าสต๊อก', showCancelButton: true, confirmButtonText: 'ลบ', cancelButtonText: 'ยกเลิก', confirmButtonColor: '#C08585' }).then(function (r) {
       if (!r.isConfirmed) return;
-      call('deleteMedWithdrawal', session.token, id).then(function () {
+      call('deleteMedWithdrawals', session.token, g.lines.map(function (w) { return w.id; })).then(function () {
         toast('success', 'ลบแล้ว'); loadWithdrawals(); refreshStockSuggestCache();
-        if (state.stock.list) loadStock();
+        if (onScreen('stock') && state.stock.list) loadStock();
       });
     });
   }
@@ -6829,14 +7070,8 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
   }
 
   function refreshMaster() {
-    call('getMasterData', session.token, gsOpts({ quiet: true })).then(function (res) {
-      if (res.ok) {
-        // Keep the already-fetched logo (a data URI) when the logo file hasn't changed.
-        var old = state.master || {};
-        var sameLogo = old.clinicInfo && res.data.clinicInfo && old.clinicInfo.logoFileId === res.data.clinicInfo.logoFileId;
-        state.master = res.data;
-        if (sameLogo && old.logoUrl) state.master.logoUrl = old.logoUrl;
-      }
+    call('getMasterData', session.token, haveV('master'), gsOpts({ quiet: true })).then(function (res) {
+      if (applyDataPart('master', res)) { saveLocalData(); loadLogo(); }
       render();
     });
   }
@@ -7048,6 +7283,8 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
       case 'dd-wd-sales': openPortal('ddWdSales', wdSalesOptions(), function (v) { state.withdraw.salesId = v; state.withdraw.page = 1; state.withdraw.reloading = true; render(); loadWithdrawals(); }, state.withdraw.salesId); break;
       case 'dd-wd-status': openPortal('ddWdStatus', statusFilterOptions(), function (v) { state.withdraw.visitStatus = v; state.withdraw.page = 1; state.withdraw.reloading = true; render(); loadWithdrawals(); }, state.withdraw.visitStatus); break;
       case 'dd-wd-actions': openWithdrawActions(arg); break;
+      case 'wd-held-record': openRecordFromHeld(state.pendingWd); break;
+      case 'wd-held-send': flushPendingWd(); break;
       case 'dd-record-actions': openRecordActions(arg); break;
       case 'view-deposit': toggleDepositPanel(arg); break;
       case 'close-deposit-panel': case 'close-deposit-panel-bg': if (ev.target === el || action === 'close-deposit-panel') closeDepositPanel(); break;
@@ -7223,6 +7460,8 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
   var DISPENSE_FIELD_RE = /^(medicineItems|chargedMedItems)\.(\d+)\.(qtyDispensed|qtyUsed|unitPrice|smallPrice)$/;
   document.addEventListener('input', function (ev) {
     var el = ev.target;
+    // รายการหัตถการ search box has no data-bind: typing only narrows its list.
+    if (ev.isTrusted && el.getAttribute && el.getAttribute('data-med-pick') === 'procedure') { openMedPicker(el); return; }
     var bindPath = el.getAttribute && el.getAttribute('data-bind');
     if (!bindPath || !state.draft) return;
     if (ev.isTrusted && el.hasAttribute('data-med-pick')) openMedPicker(el); // typing narrows the list
@@ -7372,17 +7611,7 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
     if (/^depositUseItems\.\d+\.qty$/.test(bindPath)) { refreshDepositWarnings(); return; }
     // รายการหัตถการ pick: denormalize name/price onto the line and pre-fill its amount (same as a promo pick).
     var procPick = bindPath.match(/^procedureItems\.(\d+)\.procId$/);
-    if (procPick) {
-      var procLine = state.draft.procedureItems[Number(procPick[1])];
-      var proc = (state.master.procedures || []).filter(function (p) { return p.id === val; })[0];
-      if (procLine && proc) {
-        procLine.name = proc.name; procLine.price = proc.price;
-        if (!procLine.amount) procLine.amount = proc.price;
-      }
-      render();
-      updateRecordPreview();
-      return;
-    }
+    if (procPick) { pickProcedure(Number(procPick[1]), val); return; }
     var promoPick = bindPath.match(PROMO_PICK_RE);
     if (promoPick) {
       var line = state.draft.promoItems[Number(promoPick[1])];
@@ -7488,9 +7717,12 @@ var LOGIN_IMAGE_URL = ''; // set by the login screen (refreshLoginImage), not in
   function init() {
     tellHost('ready'); // the page came through; the wrapper stops its start-up watch
     if (session.token) {
-      call('getCurrentUser', session.token, gsOpts({ quiet: true })).then(function (res) {
-        if (res.ok) { session.user = res.user; afterLogin(); }
-        else { resetToLogin(); }
+      // One request checks the session and brings master data + the patient / stock lists (unchanged kept ones are not resent).
+      loadLocalData();
+      call('getBootData', session.token, { master: haveV('master'), patients: haveV('patients'), stock: haveV('stock') }, gsOpts({ quiet: true })).then(function (res) {
+        session.user = res.user; persistSession();
+        applyBootData(res);
+        afterLogin(true);
       }, function (err) {
         // The server said the session is gone (ok:false, or requireAuth_ threw "AUTH: ...") → log in again; the call itself
         // failed (Google not answering) → keep the session and reload instead of logging the user out.
