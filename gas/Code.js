@@ -388,6 +388,8 @@ var CONFIG = {
     STOCK_LITE_KEY: 'STOCK_LITE_V5', // V5: entries also carry `qty` (พร้อมใช้, for the pickers); never cost; stored in chunks
     LITE_CHUNK_BYTES: 80000, // each CacheService value is capped at 100KB
     LITE_TTL: 21600,
+    // The stamp of each of the lists above and of master data (see dataVersion_).
+    DATA_VERSION_PREFIX: 'DATAVER_',
     // A save's answer per browser clientKey, so a resent save is not saved twice (see seenSave_).
     WITHDRAW_KEY_PREFIX: 'WDKEY_',
     RECORD_KEY_PREFIX: 'RECKEY_',
@@ -1021,6 +1023,13 @@ function resetStaffPassword(token, staffId, row) {
 function getMasterData(token) {
   var session = requireAuth_(token, 'staff');
   try { ensureDispenseFlowMigrated_(); } catch (e) { console.error('ensureDispenseFlowMigrated_: ' + e); } // never blocks the app; tried again next load
+  return masterPart_(session, null);
+}
+
+/** `have` = the stamp of the copy the browser holds: unchanged → {same: true} and nothing is read or sent. */
+function masterPart_(session, have) {
+  var v = dataVersion_(CONFIG.CACHE.MASTER_DATA_KEY); // before reading: a change while reading leaves the browser an old stamp, so it asks again
+  if (have && have === v) return { ok: true, same: true, v: v };
   var cache = CacheService.getScriptCache();
   var raw = cache.get(CONFIG.CACHE.MASTER_DATA_KEY);
   var data;
@@ -1028,11 +1037,47 @@ function getMasterData(token) {
     data = JSON.parse(raw);
   } else {
     data = buildMasterData_();
-    cache.put(CONFIG.CACHE.MASTER_DATA_KEY, JSON.stringify(data), CONFIG.CACHE.MASTER_DATA_TTL);
+    try { cache.put(CONFIG.CACHE.MASTER_DATA_KEY, JSON.stringify(data), CONFIG.CACHE.MASTER_DATA_TTL); } catch (e) { /* too big / unavailable — live data still returned */ }
   }
   var result = Object.assign({}, data);
   if (session.level !== 'admin') delete result.staff; // staff list is admin-only
-  return { ok: true, data: result };
+  return { ok: true, data: result, v: v };
+}
+
+/**
+ * The stamp of one cached list (master / patients / stock): it changes whenever that list's cache is dropped
+ * (bumpDataVersion_ in the invalidate*_ helpers). The browser keeps the list with its stamp, sends the stamp back and gets
+ * the list again only when it differs. A stamp lost from CacheService just becomes a new one — one extra download, never
+ * stale data.
+ */
+function dataVersion_(cacheKey) {
+  var k = CONFIG.CACHE.DATA_VERSION_PREFIX + cacheKey;
+  try {
+    var cache = CacheService.getScriptCache(), v = cache.get(k);
+    if (!v) { v = cacheKey + ':' + Utilities.getUuid().slice(0, 8); cache.put(k, v, 21600); }
+    return v;
+  } catch (e) { return cacheKey + ':' + Utilities.getUuid().slice(0, 8); } // no cache: always "changed"
+}
+
+function bumpDataVersion_(cacheKey) {
+  try { CacheService.getScriptCache().remove(CONFIG.CACHE.DATA_VERSION_PREFIX + cacheKey); } catch (e) { /* ignore */ }
+}
+
+/**
+ * Start-up in one request: the session's user, the three lists, each {data, v} or {same: true, v} when `have` (the stamps
+ * the browser holds: {master, patients, stock}) still match, and how many ใบสั่งซื้อ wait to be checked (the sidebar badge).
+ * An expired session answers ok:false like any call.
+ */
+function getBootData(token, have) {
+  // auth: true only when the session itself is refused — the browser logs out on that alone; any other error reloads
+  var session;
+  try { session = requireAuth_(token, 'staff'); } catch (e) { return { ok: false, auth: true, message: String(e.message || e).replace(/^AUTH: /, '') }; }
+  return safeCall_(function () {
+    try { ensureDispenseFlowMigrated_(); } catch (e) { console.error('ensureDispenseFlowMigrated_: ' + e); }
+    have = have || {};
+    var pending = getRows_(getSheet_(CONFIG.SHEETS.ORDERS)).filter(function (o) { return orderStatusOf_(o) === 'pending'; }).length;
+    return { ok: true, user: session, master: masterPart_(session, have.master), patients: patientsLitePart_(have.patients), stock: stockLitePart_(have.stock), pcheckPending: pending };
+  });
 }
 
 // Doctors/Sales use a 'Status' column with values 'active' | 'inactive'.
@@ -1076,6 +1121,7 @@ function buildMasterData_() {
 
 function invalidateMasterCache_() {
   CacheService.getScriptCache().remove(CONFIG.CACHE.MASTER_DATA_KEY);
+  bumpDataVersion_(CONFIG.CACHE.MASTER_DATA_KEY);
 }
 
 /**
@@ -1091,23 +1137,30 @@ function invalidateMasterCache_() {
 function listAllPatientsLite(token) {
   return safeCall_(function () {
     requireAuth_(token, 'staff');
-    var cached = cacheGetChunked_(CONFIG.CACHE.PATIENTS_LITE_KEY);
-    if (cached) return { ok: true, data: cached };
-    var rows = getRows_(getSheet_(CONFIG.SHEETS.PATIENTS));
-    var data = rows.map(function (p) {
-      return {
-        id: p.ID, hn: p.HN || '', firstName: p.FirstName, lastName: p.LastName, nickname: p.Nickname || '', phone: p.Phone,
-        gender: p.Gender || '', email: p.Email || '', dob: dateStr_(p.DOB), photoFileId: p.PhotoFileId || '',
-        joinedDate: dateStr_(p.JoinedDate),
-        createdAt: p.CreatedAt instanceof Date ? Utilities.formatDate(p.CreatedAt, Session.getScriptTimeZone() || 'Asia/Bangkok', 'yyyy-MM-dd HH:mm:ss') : String(p.CreatedAt || '')
-      };
-    });
-    cachePutChunked_(CONFIG.CACHE.PATIENTS_LITE_KEY, data, CONFIG.CACHE.LITE_TTL);
-    return { ok: true, data: data };
+    return patientsLitePart_(null);
   });
+}
+
+function patientsLitePart_(have) {
+  var v = dataVersion_(CONFIG.CACHE.PATIENTS_LITE_KEY);
+  if (have && have === v) return { ok: true, same: true, v: v };
+  var cached = cacheGetChunked_(CONFIG.CACHE.PATIENTS_LITE_KEY);
+  if (cached) return { ok: true, data: cached, v: v };
+  var rows = getRows_(getSheet_(CONFIG.SHEETS.PATIENTS));
+  var data = rows.map(function (p) {
+    return {
+      id: p.ID, hn: p.HN || '', firstName: p.FirstName, lastName: p.LastName, nickname: p.Nickname || '', phone: p.Phone,
+      gender: p.Gender || '', email: p.Email || '', dob: dateStr_(p.DOB), photoFileId: p.PhotoFileId || '',
+      joinedDate: dateStr_(p.JoinedDate),
+      createdAt: p.CreatedAt instanceof Date ? Utilities.formatDate(p.CreatedAt, Session.getScriptTimeZone() || 'Asia/Bangkok', 'yyyy-MM-dd HH:mm:ss') : String(p.CreatedAt || '')
+    };
+  });
+  cachePutChunked_(CONFIG.CACHE.PATIENTS_LITE_KEY, data, CONFIG.CACHE.LITE_TTL);
+  return { ok: true, data: data, v: v };
 }
 function invalidatePatientsLiteCache_() {
   cacheRemoveChunked_(CONFIG.CACHE.PATIENTS_LITE_KEY);
+  bumpDataVersion_(CONFIG.CACHE.PATIENTS_LITE_KEY);
 }
 
 /**
@@ -1162,18 +1215,25 @@ function cacheRemoveChunked_(key) {
 function listAllStockLite(token) {
   return safeCall_(function () {
     requireAuth_(token, 'staff');
-    var cached = cacheGetChunked_(CONFIG.CACHE.STOCK_LITE_KEY);
-    if (cached) return { ok: true, data: cached };
-    var rows = getRows_(getSheet_(CONFIG.SHEETS.STOCK));
-    var data = rows.map(function (s) {
-      return { id: s.ItemID, name: s.Name, category: s.Category, unit: s.Unit, packUnit: stockPack_(s).unit, packSize: stockPack_(s).size, smallPrice: stockPack_(s).size > 1 ? numOrNull_(s.SmallPrice) : null, qty: Number(s.Qty) || 0, type: stockTypeOf_(s), prices: STOCK_PRICE_TIERS.map(function (t) { return numOrNull_(s['Price' + t]); }) };
-    });
-    cachePutChunked_(CONFIG.CACHE.STOCK_LITE_KEY, data, CONFIG.CACHE.LITE_TTL);
-    return { ok: true, data: data };
+    return stockLitePart_(null);
   });
+}
+
+function stockLitePart_(have) {
+  var v = dataVersion_(CONFIG.CACHE.STOCK_LITE_KEY);
+  if (have && have === v) return { ok: true, same: true, v: v };
+  var cached = cacheGetChunked_(CONFIG.CACHE.STOCK_LITE_KEY);
+  if (cached) return { ok: true, data: cached, v: v };
+  var rows = getRows_(getSheet_(CONFIG.SHEETS.STOCK));
+  var data = rows.map(function (s) {
+    return { id: s.ItemID, name: s.Name, category: s.Category, unit: s.Unit, packUnit: stockPack_(s).unit, packSize: stockPack_(s).size, smallPrice: stockPack_(s).size > 1 ? numOrNull_(s.SmallPrice) : null, qty: Number(s.Qty) || 0, type: stockTypeOf_(s), prices: STOCK_PRICE_TIERS.map(function (t) { return numOrNull_(s['Price' + t]); }) };
+  });
+  cachePutChunked_(CONFIG.CACHE.STOCK_LITE_KEY, data, CONFIG.CACHE.LITE_TTL);
+  return { ok: true, data: data, v: v };
 }
 function invalidateStockLiteCache_() {
   cacheRemoveChunked_(CONFIG.CACHE.STOCK_LITE_KEY);
+  bumpDataVersion_(CONFIG.CACHE.STOCK_LITE_KEY);
 }
 
 /* ======================================================================
@@ -1235,6 +1295,39 @@ function seenSave_(prefix, clientKey) {
 function keepSave_(prefix, clientKey, result) {
   if (clientKey) { try { CacheService.getScriptCache().put(prefix + String(clientKey).slice(0, 64), JSON.stringify(result), CONFIG.CACHE.SAVE_KEY_TTL); } catch (e) { /* no dedupe this time */ } }
   return result;
+}
+
+/*
+ * want: what the browser would otherwise ask for right after a save ({stock, patients, view: {name, args | year, month}}).
+ * It comes back as result.fresh, read after the lock is released. A part that cannot be read is left out (the browser
+ * then loads it itself); it never turns a save that went through into a failure.
+ */
+function withFresh_(token, result, want) {
+  if (want && result && result.ok && result.data && !result.data.duplicate) result.fresh = freshData_(token, want);
+  return result;
+}
+function freshData_(token, want) {
+  var out = {};
+  function part(name, read) {
+    try { var got = read(); if (got) out[name] = got; } catch (e) { console.error('freshData_ ' + name + ': ' + e); }
+  }
+  function data(r) { return r && r.ok ? (r.v ? { data: r.data, v: r.v } : { data: r.data }) : null; }
+  var views = {
+    withdraw: function (v) { return listMedWithdrawals(token, v.args); },
+    records: function (v) { return listRecords(token, v.args); },
+    calendar: function (v) { return listRecordsForCalendar(token, v.year, v.month); },
+    deposits: function () { return listDeposits(token); }
+  };
+  beginWriteScope_(); // only reads: each sheet once for all the parts
+  try {
+    if (want.stock) part('stock', function () { return data(stockLitePart_(null)); });
+    if (want.patients) part('patients', function () { return data(patientsLitePart_(null)); });
+    var v = want.view;
+    if (v && views.hasOwnProperty(v.name)) part('view', function () { var got = data(views[v.name](v)); return got && { name: v.name, data: got.data }; });
+  } finally {
+    endWriteScope_();
+  }
+  return out;
 }
 
 /** Only keeps keys with non-empty values — used so filter objects only apply the filters actually set. */
@@ -2485,6 +2578,34 @@ function canulaItemsOf_(r) {
   return Number(r.CanulaAmount) > 0 ? [{ name: '', qty: 1, amount: Number(r.CanulaAmount) }] : [];
 }
 
+/** What a record form was opened from: UpdatedAt as text, whether the sheet gives text or a Date. */
+function recordVersion_(r) {
+  var v = r.UpdatedAt;
+  if (!v) return '';
+  return typeof v === 'string' ? v : Utilities.formatDate(v, Session.getScriptTimeZone() || 'Asia/Bangkok', 'yyyy-MM-dd HH:mm:ss');
+}
+
+/** Refuses to write over a change made after the form was opened; a client that sends no version is not checked. */
+function requireSameVersion_(version, row) {
+  if (version && version !== recordVersion_(row)) throw ValidationError_('บันทึกนี้ถูกแก้ไขไปแล้วหลังจากที่เปิดฟอร์ม — กรุณาปิดแล้วเปิดใหม่ แล้วแก้อีกครั้ง');
+}
+
+/** What a record shows that its own row does not hold: the patient's ชื่อเล่น and HN, and the ใบ each ยา came from. */
+function addRecordNames_(records) {
+  var patientById = {};
+  getRows_(getSheet_(CONFIG.SHEETS.PATIENTS)).forEach(function (p) { patientById[p.ID] = p; });
+  records.forEach(function (o) {
+    var p = patientById[o.patientId];
+    o.patientNickname = p ? (p.Nickname || '') : '';
+    o.hn = p ? (p.HN || '') : '';
+  });
+  if (!records.some(function (o) { return o.withdrawItems.length; })) return records;
+  var docNoById = {}; // by its current number
+  getRows_(getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS)).forEach(function (w) { docNoById[w.WithdrawID] = wdDocNo_(w); });
+  records.forEach(function (o) { o.withdrawItems.forEach(function (l) { l.docNo = docNoById[l.withdrawId] || ''; }); });
+  return records;
+}
+
 function mapRecordOut_(r) {
   var useCanula = String(r.UseCanula) === 'TRUE' || r.UseCanula === true;
   var canulaAmount = Number(r.CanulaAmount) || 0;
@@ -2510,7 +2631,7 @@ function mapRecordOut_(r) {
     useSupplies: String(r.UseSupplies) === 'TRUE' || r.UseSupplies === true ||
       (r.UseSupplies === '' && parseSupplies_(r.SuppliesJSON).length > 0),
     canulaAmount: canulaAmount, amount: amount, status: r.Status || 'unpaid',
-    receiptNo: r.ReceiptNo || '', note: r.Note || '', createdBy: r.CreatedBy, row: r._row,
+    receiptNo: r.ReceiptNo || '', note: r.Note || '', createdBy: r.CreatedBy, row: r._row, version: recordVersion_(r),
     // Revenue-split fields (see buildDoctorShares_/recomputeDoctorDayShares_).
     // doctorShareRaw/clinicShareRaw are the plain per-record commission split
     // BEFORE the doctor's daily-minimum-guarantee top-up is applied — the
@@ -2804,7 +2925,7 @@ function listRecords(token, opts) {
       return dateStr_(b.Date).localeCompare(dateStr_(a.Date)) || String(b.CreatedAt).localeCompare(String(a.CreatedAt));
     });
     var page = paginate_(rows, opts.page, opts.pageSize);
-    page.items = page.items.map(function (r) { var o = mapRecordOut_(r); o.hn = hnById[r.PatientID] || ''; return o; });
+    page.items = addRecordNames_(page.items.map(mapRecordOut_)); // whole records: the edit and pay forms open from them
     return { ok: true, data: page };
   });
 }
@@ -2966,18 +3087,7 @@ function getRecord(token, id) {
     var rows = getRows_(getSheet_(CONFIG.SHEETS.RECORDS));
     var r = rows.filter(function (x) { return x.RID === id; })[0];
     if (!r) throw ValidationError_('ไม่พบข้อมูลการรักษา');
-    var out = mapRecordOut_(r);
-    // Nickname isn't denormalized onto Records (only Name/Phone are) — look it
-    // up from Patients for display in the record modal/panel ("ชื่อเล่น").
-    var patient = getRows_(getSheet_(CONFIG.SHEETS.PATIENTS)).filter(function (p) { return p.ID === r.PatientID; })[0];
-    out.patientNickname = patient ? (patient.Nickname || '') : '';
-    out.hn = patient ? (patient.HN || '') : '';
-    if (out.withdrawItems.length) { // the ใบ each ยา came from, by its current number
-      var docNoById = {};
-      getRows_(getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS)).forEach(function (w) { docNoById[w.WithdrawID] = wdDocNo_(w); });
-      out.withdrawItems.forEach(function (l) { l.docNo = docNoById[l.withdrawId] || ''; });
-    }
-    return { ok: true, data: out };
+    return { ok: true, data: addRecordNames_([mapRecordOut_(r)])[0] };
   });
 }
 
@@ -3464,7 +3574,7 @@ function saveDeposit(token, payload) {
 }
 
 function saveRecord(token, record) {
-  return safeCall_(function () {
+  var result = safeCall_(function () {
     var session = requireAuth_(token, 'staff');
     // Round 14 item 1.1: หมวดหมู่การรักษา field removed from the modal UI —
     // no longer a required field. ServiceCategory column stays in the
@@ -3528,6 +3638,7 @@ function saveRecord(token, record) {
         existing = getRows_(sheet).filter(function (r) { return r.RID === record.id; })[0];
         if (!existing) throw ValidationError_('ไม่พบข้อมูลการรักษาที่จะแก้ไข');
         requireAdminIfPaid_(session, existing);
+        requireSameVersion_(record.version, existing);
       }
       var rid = isNew ? ('R' + nextSeq_('RECORD', 6)) : record.id;
 
@@ -3706,6 +3817,7 @@ function saveRecord(token, record) {
       lock.releaseLock();
     }
   });
+  return withFresh_(token, result, record && record.want);
 }
 
 function deleteRecord(token, id) {
@@ -3759,8 +3871,22 @@ function assignReceiptNo_(rid) {
   if (!record) throw ValidationError_('ไม่พบข้อมูลการรักษา');
   var receiptNo = record.ReceiptNo;
   if (!receiptNo) {
-    receiptNo = generateReceiptNo_();
-    updateRowByIndex_(sheet, CONFIG.HEADERS.Records, record._row, Object.assign({}, record, { ReceiptNo: receiptNo, UpdatedAt: nowStr_() }));
+    var issued = generateReceiptNo_();
+    // The row is read again under the lock: a save from another device while the number was issued must not be undone.
+    // UpdatedAt stays: it is the version an open form saves against, and the number is not something the form sends.
+    var lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      var now = getRows_(sheet).filter(function (r) { return r.RID === rid; })[0];
+      if (!now) throw ValidationError_('ไม่พบข้อมูลการรักษา');
+      receiptNo = now.ReceiptNo; // printed meanwhile from another device: that number stands
+      if (!receiptNo) {
+        receiptNo = issued;
+        updateRowByIndex_(sheet, CONFIG.HEADERS.Records, now._row, Object.assign({}, now, { ReceiptNo: receiptNo }));
+      }
+    } finally {
+      lock.releaseLock();
+    }
   }
   return receiptNo;
 }
@@ -3800,7 +3926,7 @@ function issueReceipt(token, rid) {
  * daily-minimum group, so that is recomputed.
  */
 function payRecord(token, rid, payload) {
-  return safeCall_(function () {
+  var result = safeCall_(function () {
     var session = requireAuth_(token, 'staff');
     payload = payload || {};
     var lock = LockService.getScriptLock();
@@ -3812,6 +3938,7 @@ function payRecord(token, rid, payload) {
       var record = getRowById_(sheet, CONFIG.HEADERS.Records, rid);
       if (!record) throw ValidationError_('ไม่พบข้อมูลการรักษา');
       requireAdminIfPaid_(session, record);
+      requireSameVersion_(payload.version, record);
       var oldStatus = record.Status || 'unpaid';
       var updated = Object.assign({}, record, { UpdatedAt: nowStr_() });
       applyPayment_(updated, payload);
@@ -3824,6 +3951,7 @@ function payRecord(token, rid, payload) {
       lock.releaseLock();
     }
   });
+  return withFresh_(token, result, payload && payload.want);
 }
 
 /** Builds the data object handed to Receipt.html for rendering / printing. */
@@ -4011,6 +4139,13 @@ function stockRowsById_() {
   return map;
 }
 
+/** The ใบ a treatment record can take from: those with something left, plus those the record itself already takes from. */
+function openDocs_(medRows, records, recordId) {
+  var mine = {};
+  records.forEach(function (r) { if (recordId && r.RID === recordId) parseLineItems_(r.WithdrawJSON).forEach(function (l) { mine[l.withdrawId] = true; }); });
+  var docs = withdrawDocs_(medRows, withdrawUsage_(records, recordId), false);
+  return docs.filter(function (d) { return d.remaining > 0 || d.lines.some(function (l) { return mine[l.id]; }); });
+}
 /**
  * The ใบ the record form can take from: those with something left, plus any the record being edited (`recordId`)
  * already took from. Quantities leave that record's own out, so what it holds counts as available to it.
@@ -4018,10 +4153,7 @@ function stockRowsById_() {
 function listOpenWithdrawals(token, recordId) {
   return safeCall_(function () {
     requireAuth_(token, 'staff');
-    var records = getRows_(getSheet_(CONFIG.SHEETS.RECORDS)), mine = {};
-    records.forEach(function (r) { if (recordId && r.RID === recordId) parseLineItems_(r.WithdrawJSON).forEach(function (l) { mine[l.withdrawId] = true; }); });
-    var docs = withdrawDocs_(getRows_(getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS)), withdrawUsage_(records, recordId), false);
-    return { ok: true, data: docs.filter(function (d) { return d.remaining > 0 || d.lines.some(function (l) { return mine[l.id]; }); }) };
+    return { ok: true, data: openDocs_(getRows_(getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS)), getRows_(getSheet_(CONFIG.SHEETS.RECORDS)), recordId) };
   });
 }
 
@@ -4031,8 +4163,8 @@ function listMedWithdrawals(token, opts) {
     var session = requireAuth_(token, 'staff');
     opts = opts || {};
     var filters = compactFilters_(opts.filters);
-    var docs = withdrawDocs_(getRows_(getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS)), withdrawUsage_(getRows_(getSheet_(CONFIG.SHEETS.RECORDS))),
-      session.level === 'admin', stockRowsById_(), patientHnById_());
+    var medRows = getRows_(getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS)), records = getRows_(getSheet_(CONFIG.SHEETS.RECORDS));
+    var docs = withdrawDocs_(medRows, withdrawUsage_(records), session.level === 'admin', stockRowsById_(), patientHnById_());
     if (filters.q) {
       var q = String(filters.q).trim().toLowerCase();
       docs = docs.filter(function (d) {
@@ -4044,7 +4176,9 @@ function listMedWithdrawals(token, opts) {
     if (filters.salesId) docs = docs.filter(function (d) { return d.salesId === filters.salesId; });
     if (filters.state === 'open') docs = docs.filter(function (d) { return d.remaining > 0; });
     else if (filters.state === 'done') docs = docs.filter(function (d) { return d.remaining <= 0; });
-    return { ok: true, data: paginate_(docs, opts.page, opts.pageSize) };
+    var page = paginate_(docs, opts.page, opts.pageSize);
+    page.openDocs = openDocs_(medRows, records, ''); // for the record form, so opening one asks nothing
+    return { ok: true, data: page };
   });
 }
 
@@ -4055,7 +4189,7 @@ function listMedWithdrawals(token, opts) {
  * Stock moves by the difference. A line never goes below what was taken or returned from it.
  */
 function saveMedWithdrawal(token, payload) {
-  return safeCall_(function () {
+  var result = safeCall_(function () {
     var session = requireAuth_(token, 'staff');
     payload = payload || {};
     var docId = String(payload.id || '');
@@ -4135,6 +4269,7 @@ function saveMedWithdrawal(token, payload) {
       lock.releaseLock();
     }
   });
+  return withFresh_(token, result, payload && payload.want);
 }
 
 /** คืนยา (admin): puts part of what is left on a ใบ back into Stock. lines: [{id, qty}]. */

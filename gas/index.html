@@ -803,7 +803,8 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
       if (key) busyStart(key);
       writesInFlight++; // after the repeat check: a dropped press is not on its way
     }
-    var settle = function () { if (write) writesInFlight--; if (sig) delete inflightWrites[sig]; if (key) busyEnd(key); };
+    // once a save of ours is answered — saved, refused or lost — whatever is held may be out of date
+    var settle = function () { if (write) { writesInFlight--; swrClear(); } if (sig) delete inflightWrites[sig]; if (key) busyEnd(key); };
     setLoading(true, write, WRITE_LABELS[fnName]);
     return new Promise(function (resolve, reject) {
       if (!window.google || !window.google.script || !window.google.script.run) {
@@ -845,7 +846,6 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
         if (!opts.quiet) toast('error', res.message || 'เกิดข้อผิดพลาด');
         var e = new Error(res.message || 'เกิดข้อผิดพลาด'); e.serverResult = res; throw e;
       }
-      if (write) swrClear(); // our own save: whatever was cached may be out of date
       return res;
     }, function (err) {
       if (!opts.quiet) toast('error', (err && err.message) || 'การเชื่อมต่อผิดพลาด');
@@ -866,10 +866,19 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
    * The last answer for each list (stock / records / withdrawals / expenses / purchases, per page + filter) is kept in memory:
    * coming back to it shows that straight away while the loader fetches the fresh one behind it. Memory only — never
    * localStorage, the lists carry patient data — dropped by any save of ours (call), and on logout. */
-  var swrStore = {};
+  var swrStore = {}, swrGen = 0; // swrGen: an answer asked for before a clear is not held (see holdOpenDocs)
   function swrGet(key) { return swrStore[key] || null; }
   function swrPut(key, data) { swrStore[key] = data; }
-  function swrClear() { swrStore = {}; }
+  function swrClear() { swrGen++; swrStore = {}; }
+  /* What a form needs, kept from the list that brought it so opening it asks nothing: memory only, dropped by any save of
+   * ours (swrClear), not used after HELD_MS. Another device's change meanwhile is caught by the server when saving. */
+  var HELD_MS = 300000;
+  function holdOpenDocs(docs) { swrPut('openDocs', { docs: docs, at: Date.now() }); }
+  /** A copy of the held ใบ with something left, or null. */
+  function heldOpenDocs() {
+    var h = swrGet('openDocs');
+    return h && Date.now() - h.at < HELD_MS ? JSON.parse(JSON.stringify(h.docs)) : null;
+  }
 
   /* ---------------------------------------------------------------- */
   /* Session                                                             */
@@ -895,7 +904,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
   // just individual buttons within a page, which was the only RBAC that
   // existed before this round — see isAdmin() usages elsewhere for those).
   // Filtered out of both the sidebar list (shellTemplate) and the initial
-  // post-login landing screen (afterLogin) — see goNav()'s guard too.
+  // post-login landing screen (enterApp) — see goNav()'s guard too.
   var NAV = [
     { id: 'dash', label: 'Dashboard', icon: 'space_dashboard', sub: 'ภาพรวมรายได้ ค่าใช้จ่าย และกำไรของคลินิก', adminOnly: true },
     // Flow: ใบจัดยา (เซลล์ ยังไม่มีคนไข้) > บันทึกการรักษา (คนไข้ เบิกยาจากใบ, รอชำระ) > เสร็จสิ้น (ชำระแล้ว).
@@ -922,6 +931,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
     // Suggestion caches (patient/stock autocomplete) — loaded once on first
     // app load and only re-fetched after a save/delete touches that entity.
     suggestCache: { patients: null, stock: null },
+    dataV: { master: '', patients: '', stock: '' }, // the server's stamp of each list held (see haveV)
     modal: null, draft: null, portal: null,
     dash: { data: null, from: (todayStr()).slice(0, 8) + '01', to: todayStr(), sort: { col: 'key', dir: 'desc' } },
     // Round 15 item 4: "searchSuggest"/"orderSearchSuggest" hold the current
@@ -1309,47 +1319,92 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
     if (!u || !p || state.loginBusy) return;
     state.loginBusy = true; state.loginError = ''; render();
     call('login', u, p, gsOpts({ quiet: true })).then(function (res) {
-      state.loginBusy = false;
-      if (!res.ok) { state.loginError = res.message || 'เข้าสู่ระบบไม่สำเร็จ'; render(); return; }
+      if (!res.ok) { state.loginBusy = false; state.loginError = res.message || 'เข้าสู่ระบบไม่สำเร็จ'; render(); return; }
       session = { token: res.token, user: res.user };
       persistSession();
-      afterLogin();
+      bootData().then(function (boot) { if (boot.ok) enterApp(boot); else resetToLogin(); }, function (err) {
+        if (err && err.serverResult && err.serverResult.auth) { resetToLogin(); return; }
+        state.loginBusy = false; reloadApp('เชื่อมต่อเซิร์ฟเวอร์ไม่ได้'); // signed in already: the reload starts from the session
+      });
     }, function (err) {
       state.loginBusy = false; state.loginError = (err && err.message) || 'เข้าสู่ระบบไม่สำเร็จ'; render();
     });
   }
 
-  function afterLogin() {
-    // Round 18 item 2: Dashboard is now admin-only (see NAV's `adminOnly`
-    // flags) — a staff session can't land on a screen its own sidebar never
-    // shows a button for, so it lands on the first screen it IS allowed to
-    // see instead (บันทึกการรักษา, currently — recomputed from `allowedNav()`
-    // rather than hardcoded, so this stays correct if the admin-only set
-    // ever changes).
+  /* Master data and the stock list are kept in this browser with the server's stamps, so start-up downloads only what changed.
+   * Kept per user and removed at logout; the staff list and the patients never go into it. */
+  var DATA_KEY = 'valin_data';
+  function loadLocalData() {
+    try {
+      var o = JSON.parse(localStorage.getItem(DATA_KEY) || 'null');
+      if (!o || !session.user || o.user !== session.user.username) return;
+      if (o.master && o.master.data) { state.master = o.master.data; state.dataV.master = o.master.v || ''; }
+      if (o.stock && o.stock.data) { state.suggestCache.stock = o.stock.data; state.dataV.stock = o.stock.v || ''; }
+    } catch (e) { /* unreadable: the server sends everything */ }
+  }
+  function saveLocalData() {
+    if (!session.user) return; // an answer that arrived after logout
+    try {
+      var master = null;
+      if (state.master && state.dataV.master) {
+        master = { v: state.dataV.master, data: Object.assign({}, state.master) };
+        delete master.data.staff; delete master.data.logoUrl;
+      }
+      localStorage.setItem(DATA_KEY, JSON.stringify({
+        user: session.user.username, master: master,
+        stock: state.suggestCache.stock && state.dataV.stock ? { v: state.dataV.stock, data: state.suggestCache.stock } : null
+      }));
+    } catch (e) { /* full / blocked: next start-up downloads them again */ }
+  }
+  /** The stamp to send for one list: only when it is really held — an admin's master data includes the staff list, which is not kept. */
+  function haveV(name) {
+    var held = name === 'master' ? state.master : state.suggestCache[name];
+    if (!held || (name === 'master' && session.user && session.user.level === 'admin' && !held.staff)) return '';
+    return state.dataV[name] || '';
+  }
+  function applyDataPart(name, part) {
+    if (!part || !part.ok) return;
+    state.dataV[name] = part.v || '';
+    if (part.same) return;
+    if (name === 'master') {
+      // Keep the already-fetched logo (a data URI) when the logo file hasn't changed.
+      var old = state.master || {};
+      state.master = part.data;
+      if (old.logoUrl && old.clinicInfo && part.data.clinicInfo && old.clinicInfo.logoFileId === part.data.clinicInfo.logoFileId) state.master.logoUrl = old.logoUrl;
+    } else state.suggestCache[name] = part.data;
+  }
+  function applyBootData(res) {
+    applyDataPart('master', res.master); applyDataPart('patients', res.patients); applyDataPart('stock', res.stock);
+    saveLocalData();
+  }
+  /** The one start-up request: checks the session and brings master data, the patient / stock lists and the ใบสั่งซื้อ badge. */
+  function bootData() {
+    loadLocalData();
+    return call('getBootData', session.token, { master: haveV('master'), patients: haveV('patients'), stock: haveV('stock') }, gsOpts({ quiet: true }));
+  }
+  /** Clinic logo (Settings > ข้อมูลบริษัท) in the sidebar — fetched on its own so it never holds up the first paint. */
+  function loadLogo() {
+    var info = state.master && state.master.clinicInfo;
+    if (!info || !info.logoFileId || state.master.logoUrl) return;
+    call('getPhotoUrl', session.token, info.logoFileId, gsOpts({ quiet: true })).then(function (r) {
+      if (state.master) { state.master.logoUrl = r.data; render(); }
+    });
+  }
+  function enterApp(res) {
+    session.user = res.user; persistSession();
+    state.loginBusy = false;
+    // Dashboard is admin-only (see NAV's adminOnly flags): staff land on the first screen they are allowed to see.
     state.screen = isAdmin() ? 'dash' : allowedNav()[0].id;
     state.records.status = '';
-    call('getMasterData', session.token, gsOpts({ quiet: true })).then(function (res) {
-      if (res.ok) state.master = res.data;
-      render();
-      loadPurchaseChecks(); // the เช็ครายการจัดซื้อ badge: how many POs wait to be checked
-      if (state.screen === 'dash') loadDash();
-      // Clinic logo (Settings > ข้อมูลบริษัท) shows in the sidebar brand
-      // mark once fetched — fire-and-render separately so it never blocks
-      // the rest of the app from painting.
-      if (res.ok && res.data.clinicInfo && res.data.clinicInfo.logoFileId) {
-        call('getPhotoUrl', session.token, res.data.clinicInfo.logoFileId, gsOpts({ quiet: true })).then(function (r) {
-          state.master.logoUrl = r.data; render();
-        });
-      }
-    }, function () { render(); });
-    // Seed the dropdown/suggestion caches once on first load; they're only
-    // re-fetched later when the underlying patient/stock data changes.
-    refreshPatientsSuggestCache();
-    refreshStockSuggestCache();
+    state.pcheck.pending = res.pcheckPending || 0;
+    applyBootData(res);
+    render();
+    loadLogo();
+    if (state.screen === 'dash') loadDash();
   }
   function refreshPatientsSuggestCache() {
     return call('listAllPatientsLite', session.token, gsOpts({ quiet: true })).then(function (res) {
-      if (res.ok) { state.suggestCache.patients = res.data; render(); }
+      if (res.ok) { applyDataPart('patients', res); render(); }
     });
   }
   /** Round 15 item 1.2: "ชื่อเล่น" suffix — e.g. " (แนน)" — for a patientId,
@@ -1362,7 +1417,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
   }
   function refreshStockSuggestCache() {
     return call('listAllStockLite', session.token, gsOpts({ quiet: true })).then(function (res) {
-      if (res.ok) state.suggestCache.stock = res.data;
+      if (res.ok) { applyDataPart('stock', res); saveLocalData(); }
     });
   }
 
@@ -1371,6 +1426,8 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
   }
   function resetToLogin() {
     clearSession();
+    try { localStorage.removeItem(DATA_KEY); } catch (e) { /* ignore */ } // the next person starts clean
+    state.dataV = { master: '', patients: '', stock: '' }; state.loginBusy = false;
     state.screen = 'login'; state.master = null;
     swrClear(); state.suggestCache.patients = null; state.suggestCache.stock = null; // nothing of this session's data stays in memory
     state.pcheck.list = null; state.pcheck.pending = 0;
@@ -2430,13 +2487,64 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
   /* ================================================================== */
   /* RECORDS — บันทึกการรักษา + ใบเสร็จ                                    */
   /* ================================================================== */
+  function onScreen(id) { return state.screen === id; }
+  function recordsArgs() { var r = state.records; return { page: r.page, filters: { q: r.q, doctorId: r.doctorId, status: r.status } }; }
+  /* ---- A save asks for what the screen would load next, and gets it with the answer (see withFresh_ in Code.js) ---- */
+  function viewKey(name) {
+    if (name === 'withdraw') return withdrawKey();
+    if (name === 'records') return recordsKey();
+    if (name === 'calendar') return 'cal|' + state.records.calYear + '|' + state.records.calMonth;
+    return name;
+  }
+  /** {want: to send with the save, key: which list that was} */
+  function askFresh(opts) {
+    var want = { stock: true }, view = null;
+    if (opts && opts.patients) want.patients = true;
+    if (onScreen('withdraw')) view = { name: 'withdraw', args: withdrawArgs() };
+    else if (onScreen('records')) view = state.records.view === 'calendar' ? { name: 'calendar', year: state.records.calYear, month: state.records.calMonth } : { name: 'records', args: recordsArgs() };
+    else if (onScreen('deposits')) view = { name: 'deposits' };
+    if (view) want.view = view;
+    return { want: want, key: view ? viewKey(view.name) : '' };
+  }
+  /* Whole records as the list brought them, so แก้ไข / ชำระ open with no request (kept like the open ใบ above). */
+  function holdRows(items) { (items || []).forEach(function (r) { swrPut('row|' + r.id, { record: r, at: Date.now() }); }); }
+  /** A copy of the held record, or null. */
+  function heldRow(id) {
+    var h = swrGet('row|' + id);
+    return h && Date.now() - h.at < HELD_MS ? JSON.parse(JSON.stringify(h.record)) : null;
+  }
+
+  /** Takes what came back with a save; says which parts the screen no longer has to load. */
+  function applyFresh(res, asked) {
+    var f = (res && res.fresh) || {}, done = { stock: false, patients: false, view: false };
+    if (f.stock) { state.suggestCache.stock = f.stock.data; state.dataV.stock = f.stock.v || ''; saveLocalData(); done.stock = true; }
+    if (f.patients) { state.suggestCache.patients = f.patients.data; state.dataV.patients = f.patients.v || ''; done.patients = true; }
+    var v = f.view;
+    if (v) {
+      if (v.name === 'withdraw' || v.name === 'records') swrPut(asked.key, v.data);
+      if (v.data.openDocs) holdOpenDocs(v.data.openDocs);
+      if (v.name === 'records') holdRows(v.data.items);
+      // another page / filter / screen since the save was sent: leave it to that screen's own load
+      var shown = v.name === 'calendar' || v.name === 'records' ? onScreen('records') && (state.records.view === 'calendar') === (v.name === 'calendar') : onScreen(v.name);
+      if (asked.key === viewKey(v.name) && shown) {
+        if (v.name === 'calendar') state.records.calData = v.data;
+        else { state[v.name].list = v.data; state[v.name].reloading = false; }
+        done.view = true;
+        render();
+      }
+    }
+    return done;
+  }
   function recordsKey() { var r = state.records; return 'rec|' + [r.page, r.q, r.doctorId, r.status].join('|'); }
   function loadRecords() {
     var key = recordsKey(), hit = swrGet(key);
+    state.records.listStale = false;
     if (hit && state.records.list !== hit) { state.records.list = hit; state.records.reloading = false; render(); }
-    call('listRecords', session.token, { page: state.records.page, filters: { q: state.records.q, doctorId: state.records.doctorId, status: state.records.status } })
+    var gen = swrGen;
+    call('listRecords', session.token, recordsArgs())
       .then(function (res) {
         swrPut(key, res.data);
+        if (gen === swrGen) holdRows(res.data.items);
         if (key !== recordsKey()) return; // another page / filter was asked for meanwhile
         state.records.list = res.data; state.records.reloading = false; render();
       });
@@ -2559,7 +2667,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
     render(); loadCalendar();
   }
 
-  function newRecordModal() {
+  function newRecordModal(preselectDocId) {
     state.records.opdPhotoUrl = null;
     openModal('record', Object.assign({
       date: todayStr(), patientId: '', patientName: '', phone: '', patientNickname: '', serviceCategory: '', detail: '',
@@ -2567,53 +2675,56 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
       amount: 0, otherAmount: 0, status: 'unpaid', note: '', receiptNo: '',
       opdImageFileId: '',
       _patientQuery: '', _patientSuggest: []
-    }, emptyLineItemGroups()));
+    }, emptyLineItemGroups(), preselectDocId ? { useWithdraw: true, _preselect: preselectDocId } : {}));
     loadDraftDocs();
   }
   function editRecordModal(id) {
+    var held = heldRow(id);
+    if (held) { openRecordForm(held); return; }
+    call('getRecord', session.token, id).then(function (res) { openRecordForm(res.data); });
+  }
+  /** The edit form of a saved record (d: as getRecord gives it; changed in place into the draft). */
+  function openRecordForm(d) {
     state.records.opdPhotoUrl = null;
-    call('getRecord', session.token, id).then(function (res) {
-      var d = res.data;
-      d._patientQuery = d.patientName; d._patientSuggest = [];
-      ['ownMedItems', 'depositUseItems', 'messengerItems', 'procedureItems', 'withdrawItems', 'chargedMedItems', 'canulaItems', 'oralMedItems'].forEach(function (k) { d[k] = d[k] || []; });
-      d.useWithdraw = d.withdrawItems.length > 0;
-      d._wd = {}; d._picked = []; d._docs = null;
-      d.withdrawItems.forEach(function (l) {
-        var dep = Number(l.qtyDeposit) > 0;
-        d._wd[l.withdrawId] = { qty: dep ? l.qtyUsed : l.qtyDispensed, mode: dep ? 'deposit' : 'home', expiry: l.expiry || '' };
-        if (dep) d._wd[l.withdrawId].held = l.qtyDispensed;
-      });
-      d.payments = (d.payments || []).filter(function (x) { return PAY_METHODS.indexOf(x.method) > -1; }).map(function (x) { return { method: x.method, amount: x.amount }; });
-      d._noMethod = d.status === 'paid' && !d.payments.length;
-      if (!d.payments.length) d.payments = [{ method: d._noMethod ? '' : 'เงินสด', amount: '' }];
-      d._printReceipt = d.status !== 'paid';
-      d._savedStatus = d.status;
-      // A record from before รายการหัตถการ only has its จำนวนเงินหัตถการ — show it as one line so it's kept.
-      if (!d.procedureItems.length && Number(d.amount) > 0) {
-        d.useProcedure = true;
-        d.procedureItems = [{ procId: '', name: 'หัตถการ (รายการเดิม)', price: Number(d.amount), amount: Number(d.amount) }];
-      }
-      // Lines saved before แพทย์ต่อรายการ belong to the record's one doctor.
-      d.procedureItems.concat(d.promoItems || []).forEach(function (l) { if (!l.doctorId) l.doctorId = d.doctorId || ''; });
-      // Canula lines from before ราคา/หน่วย + แพทย์ต่อรายการ: price = amount ÷ qty, doctor = the first หัตถการ/โปร line's.
-      var canulaDoc = (d.procedureItems.concat(d.promoItems || []).filter(function (l) { return l.doctorId; })[0] || {}).doctorId || d.doctorId || '';
-      d.canulaItems.forEach(function (l) {
-        if (!l.doctorId) l.doctorId = canulaDoc;
-        if ((l.unitPrice === undefined || l.unitPrice === null || l.unitPrice === '') && Number(l.qty) > 0) l.unitPrice = Math.round((Number(l.amount) || 0) / Number(l.qty) * 100) / 100;
-      });
-      // What this record already took from ยาฝาก is still available to it while editing (see depositUseOptions).
-      d._origPatientId = d.patientId; d._oldDepositUse = {};
-      d._origSalesId = d.salesId; // same sales person keeps the saved salesCommissionPct (see previewShares)
-      if (d.stockApplied && d.useDepositUse) d.depositUseItems.forEach(function (l) { d._oldDepositUse[l.itemId] = (d._oldDepositUse[l.itemId] || 0) + (Number(l.qty) || 0); });
-      openModal('record', d);
-      loadDraftDeposits();
-      loadDraftDocs();
-      if (d.opdImageFileId) {
-        call('getPhotoUrl', session.token, d.opdImageFileId, gsOpts({ quiet: true })).then(function (r) {
-          state.records.opdPhotoUrl = r.data; render();
-        });
-      }
+    d._patientQuery = d.patientName; d._patientSuggest = [];
+    ['ownMedItems', 'depositUseItems', 'messengerItems', 'procedureItems', 'withdrawItems', 'chargedMedItems', 'canulaItems', 'oralMedItems'].forEach(function (k) { d[k] = d[k] || []; });
+    d.useWithdraw = d.withdrawItems.length > 0;
+    d._wd = {}; d._picked = []; d._docs = null;
+    d.withdrawItems.forEach(function (l) {
+      var dep = Number(l.qtyDeposit) > 0;
+      d._wd[l.withdrawId] = { qty: dep ? l.qtyUsed : l.qtyDispensed, mode: dep ? 'deposit' : 'home', expiry: l.expiry || '' };
+      if (dep) d._wd[l.withdrawId].held = l.qtyDispensed;
     });
+    d.payments = (d.payments || []).filter(function (x) { return PAY_METHODS.indexOf(x.method) > -1; }).map(function (x) { return { method: x.method, amount: x.amount }; });
+    d._noMethod = d.status === 'paid' && !d.payments.length;
+    if (!d.payments.length) d.payments = [{ method: d._noMethod ? '' : 'เงินสด', amount: '' }];
+    d._printReceipt = d.status !== 'paid';
+    d._savedStatus = d.status;
+    // A record from before รายการหัตถการ only has its จำนวนเงินหัตถการ — show it as one line so it's kept.
+    if (!d.procedureItems.length && Number(d.amount) > 0) {
+      d.useProcedure = true;
+      d.procedureItems = [{ procId: '', name: 'หัตถการ (รายการเดิม)', price: Number(d.amount), amount: Number(d.amount) }];
+    }
+    // Lines saved before แพทย์ต่อรายการ belong to the record's one doctor.
+    d.procedureItems.concat(d.promoItems || []).forEach(function (l) { if (!l.doctorId) l.doctorId = d.doctorId || ''; });
+    // Canula lines from before ราคา/หน่วย + แพทย์ต่อรายการ: price = amount ÷ qty, doctor = the first หัตถการ/โปร line's.
+    var canulaDoc = (d.procedureItems.concat(d.promoItems || []).filter(function (l) { return l.doctorId; })[0] || {}).doctorId || d.doctorId || '';
+    d.canulaItems.forEach(function (l) {
+      if (!l.doctorId) l.doctorId = canulaDoc;
+      if ((l.unitPrice === undefined || l.unitPrice === null || l.unitPrice === '') && Number(l.qty) > 0) l.unitPrice = Math.round((Number(l.amount) || 0) / Number(l.qty) * 100) / 100;
+    });
+    // What this record already took from ยาฝาก is still available to it while editing (see depositUseOptions).
+    d._origPatientId = d.patientId; d._oldDepositUse = {};
+    d._origSalesId = d.salesId; // same sales person keeps the saved salesCommissionPct (see previewShares)
+    if (d.stockApplied && d.useDepositUse) d.depositUseItems.forEach(function (l) { d._oldDepositUse[l.itemId] = (d._oldDepositUse[l.itemId] || 0) + (Number(l.qty) || 0); });
+    openModal('record', d);
+    loadDraftDeposits();
+    loadDraftDocs();
+    if (d.opdImageFileId) {
+      call('getPhotoUrl', session.token, d.opdImageFileId, gsOpts({ quiet: true })).then(function (r) {
+        state.records.opdPhotoUrl = r.data; render();
+      });
+    }
   }
   function deleteRecordConfirm(id) {
     Swal.fire({ icon: 'warning', title: 'ลบบันทึกการรักษา?', showCancelButton: true, confirmButtonText: 'ลบ', cancelButtonText: 'ยกเลิก', confirmButtonColor: '#C08585' }).then(function (r) {
@@ -3526,9 +3637,8 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
   function loadDraftDocs() {
     var d = state.draft;
     d._docs = null;
-    call('listOpenWithdrawals', session.token, d.id || '', gsOpts({ quiet: true })).then(function (res) {
-      if (state.draft !== d) return;
-      d._docs = res.data || [];
+    var fill = function (docs) {
+      d._docs = docs;
       var picked = d._picked.filter(Boolean);
       d._docs.forEach(function (doc) {
         var wanted = doc.docId === d._preselect || doc.lines.some(function (l) { return d._wd[l.id]; });
@@ -3539,6 +3649,11 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
       d._picked = picked.length ? picked : [''];
       syncWdEntries(d);
       render(); updateRecordPreview();
+    };
+    var held = d.id ? null : heldOpenDocs(); // an existing record's own lines have to be counted by the server
+    if (held) { fill(held); return; }
+    call('listOpenWithdrawals', session.token, d.id || '', gsOpts({ quiet: true })).then(function (res) {
+      if (state.draft === d) fill(res.data || []);
     }, function () { if (state.draft === d) { d._docsFailed = true; render(); } });
   }
   /** A ใบ was chosen in a block: its sales person becomes the record's when none is set. */
@@ -4148,24 +4263,33 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
     });
     var print = d.status === 'paid' && d._printReceipt;
     payload.clientKey = saveKey(d, payload);
+    var asked = askFresh({ patients: !!np });
+    payload.want = asked.want;
     call('saveRecord', session.token, payload).then(function (res) {
-      toast('success', 'บันทึกข้อมูลการรักษาแล้ว'); closeModal(); refreshStockSuggestCache();
-      if (np) refreshPatientsSuggestCache(); // the new patient is in ข้อมูลคนไข้ now
+      toast('success', 'บันทึกข้อมูลการรักษาแล้ว'); closeModal();
+      var applied = applyFresh(res, asked);
+      if (np && !applied.patients) refreshPatientsSuggestCache(); // the new patient is in ข้อมูลคนไข้ now
       // Round 12 item 1.3: refresh whichever Records view is on screen — the
       // table load above alone left a stale calendar (state.records.calData)
       // when the modal was opened from calendar view, since loadRecords()
       // only refetches the table's listRecords data.
-      afterRecordWrite();
-      if (state.stock.list) loadStock();
+      afterRecordWrite(applied);
       if (print && res.data) issueReceiptAction(res.data.id);
     });
   }
-  /** Refreshes everything a record save/payment can change that is on screen. */
-  function afterRecordWrite() {
-    loadRecords();
-    if (state.records.calData) loadCalendar();
-    if (state.withdraw.list) loadWithdrawals();
-    if (state.screen === 'deposits') loadDeposits();
+  /** After a record save / payment (applied = what came back with it, see applyFresh): loads only what is on screen and did
+   * not come back. Other screens reload when they are opened (goNav). */
+  function afterRecordWrite(applied) {
+    var got = applied || {}, calendar = onScreen('records') && state.records.view === 'calendar';
+    if (!got.stock) refreshStockSuggestCache();
+    if (!calendar) state.records.calData = null; // out of date: read again when the calendar is shown
+    else state.records.listStale = true; // the list too, when it is switched back to (rec-view)
+    if (got.view) return;
+    if (calendar) loadCalendar();
+    else if (onScreen('records')) loadRecords();
+    if (onScreen('withdraw')) loadWithdrawals();
+    if (onScreen('stock') && state.stock.list) loadStock();
+    if (onScreen('deposits')) loadDeposits();
   }
 
   /* ================================================================== */
@@ -4174,6 +4298,8 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
   var PAY_STATUS_OPTS = [{ value: 'unpaid', label: 'รอชำระ' }, { value: 'paid', label: 'ชำระแล้ว' }, { value: 'cancelled', label: 'ยกเลิก' }];
   /* ---- ชำระเงิน from the record list / panel; the record form has the same fields ---- */
   function payRecordAction(id) {
+    var held = heldRow(id);
+    if (held) { openPaymentModal(held); return; }
     call('getRecord', session.token, id).then(function (res) { openPaymentModal(res.data); });
   }
   // A bill can be paid with up to 3 methods (e.g. เงินสด 4,000 + โอนเงิน 500): d.payments = [{method, amount}]. With one line the
@@ -4268,11 +4394,14 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
     var d = state.draft;
     var payload = payPayload(d, payTotal());
     if (!payload) return;
+    if (d.rec && d.rec.version) payload.version = d.rec.version; // refused if the record changed since this was opened
     payload.clientKey = saveKey(d, [d.id, payload]);
-    call('payRecord', session.token, d.id, payload).then(function () {
+    var asked = askFresh();
+    payload.want = asked.want;
+    call('payRecord', session.token, d.id, payload).then(function (res) {
       toast('success', d.status === 'paid' ? 'บันทึกการชำระเงินแล้ว' : 'บันทึกสถานะแล้ว');
       closeModal();
-      afterRecordWrite();
+      afterRecordWrite(applyFresh(res, asked));
       if (state.records.panel && state.records.panel.id === d.id) openRecordPanel(d.id);
       if (d.status === 'paid' && d.printReceipt) issueReceiptAction(d.id);
     });
@@ -4814,12 +4943,15 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
   /* sales person, valued at ราคาทุน (ราคา/จำนวนเงิน columns: admin only;   */
   /* the server never sends them to staff).                              */
   /* ================================================================== */
+  function withdrawArgs() { var w = state.withdraw; return { page: w.page, filters: { q: w.q, state: w.status, salesId: w.salesId } }; }
   function withdrawKey() { var w = state.withdraw; return 'wd|' + [w.page, w.q, w.status, w.salesId].join('|'); }
   function loadWithdrawals() {
-    var q = state.withdraw.q, key = withdrawKey(), hit = swrGet(key);
+    var key = withdrawKey(), hit = swrGet(key);
     if (hit && state.withdraw.list !== hit) { state.withdraw.list = hit; state.withdraw.reloading = false; render(); }
-    call('listMedWithdrawals', session.token, { page: state.withdraw.page, filters: { q: q, state: state.withdraw.status, salesId: state.withdraw.salesId } }).then(function (res) {
+    var gen = swrGen;
+    call('listMedWithdrawals', session.token, withdrawArgs()).then(function (res) {
       swrPut(key, res.data);
+      if (gen === swrGen && res.data.openDocs) holdOpenDocs(res.data.openDocs);
       if (key !== withdrawKey()) return; // a newer search / page is already on its way
       state.withdraw.list = res.data; state.withdraw.reloading = false; render();
     });
@@ -4931,9 +5063,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
   }
   /** "บันทึกการรักษา" from a ใบ: a new record with that ใบ already chosen. */
   function withdrawToRecord(docId) {
-    newRecordModal();
-    state.draft.useWithdraw = true; state.draft._preselect = docId;
-    render();
+    newRecordModal(docId);
   }
 
   /* ---- สร้าง / แก้ไข ใบจัดยา: date, number, sales, medicine lines (no patient) ---- */
@@ -5103,6 +5233,8 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
       lines: lines.map(function (l) { return { id: l.id || '', itemId: withdrawLineItemId(l), qty: withdrawLineQty(l) }; })
     };
     payload.clientKey = saveKey(d, payload);
+    var asked = askFresh();
+    payload.want = asked.want;
     call('saveMedWithdrawal', session.token, payload).then(function (res) {
       var dup = res.data && res.data.duplicate;
       if (dup) {
@@ -5113,13 +5245,15 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
       }
       toast('success', 'บันทึกใบจัดยาแล้ว');
       closeModal();
-      afterWithdrawWrite();
+      afterWithdrawWrite(applyFresh(res, asked));
     });
   }
-  function afterWithdrawWrite() {
-    refreshStockSuggestCache();
-    loadWithdrawals();
-    if (state.stock.list) loadStock();
+  function afterWithdrawWrite(applied) {
+    var got = applied || {};
+    if (!got.stock) refreshStockSuggestCache();
+    if (got.view) return;
+    if (onScreen('withdraw')) loadWithdrawals();
+    if (onScreen('stock') && state.stock.list) loadStock();
   }
   function deleteWithdrawConfirm(g) {
     Swal.fire({ icon: 'warning', title: 'ลบใบจัดยา ' + g.docNo + '?', text: 'จำนวนยาคงเหลือในใบจะถูกคืนเข้าสต๊อก', showCancelButton: true, confirmButtonText: 'ลบ', cancelButtonText: 'ยกเลิก', confirmButtonColor: '#C08585' }).then(function (r) {
@@ -7054,13 +7188,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
 
   function refreshMaster() {
     call('getMasterData', session.token, gsOpts({ quiet: true })).then(function (res) {
-      if (res.ok) {
-        // Keep the already-fetched logo (a data URI) when the logo file hasn't changed.
-        var old = state.master || {};
-        var sameLogo = old.clinicInfo && res.data.clinicInfo && old.clinicInfo.logoFileId === res.data.clinicInfo.logoFileId;
-        state.master = res.data;
-        if (sameLogo && old.logoUrl) state.master.logoUrl = old.logoUrl;
-      }
+      if (res.ok) { applyDataPart('master', res); saveLocalData(); loadLogo(); }
       render();
     });
   }
@@ -7240,7 +7368,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
       case 'record-panel-receipt': issueReceiptAction(arg); break;
       case 'record-panel-edit': closeRecordPanel(); editRecordModal(arg); break;
       case 'records-page': state.records.page = Number(arg); render(); loadRecords(); break;
-      case 'rec-view': state.records.view = arg; render(); if (arg === 'calendar' && !state.records.calData) loadCalendar(); break;
+      case 'rec-view': state.records.view = arg; render(); if (arg === 'calendar' && !state.records.calData) loadCalendar(); else if (arg !== 'calendar' && state.records.listStale) loadRecords(); break;
       case 'cal-prev': calNav(-1); break;
       case 'cal-next': calNav(1); break;
       // Round 19 item 2: picking a filter dropdown used to swap the table's
@@ -7704,13 +7832,14 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
   function init() {
     tellHost('ready'); // the page came through; the wrapper stops its start-up watch
     if (session.token) {
-      call('getCurrentUser', session.token, gsOpts({ quiet: true })).then(function (res) {
-        if (res.ok) { session.user = res.user; afterLogin(); }
-        else { resetToLogin(); }
+      bootData().then(function (res) {
+        if (res.ok) enterApp(res);
+        else if (res.auth) resetToLogin();
+        else reloadApp('เชื่อมต่อเซิร์ฟเวอร์ไม่ได้');
       }, function (err) {
-        // The server said the session is gone (ok:false, or requireAuth_ threw "AUTH: ...") → log in again; the call itself
-        // failed (Google not answering) → keep the session and reload instead of logging the user out.
-        if ((err && err.serverResult) || /AUTH/.test(String(err && err.message || err))) resetToLogin(); else reloadApp('เชื่อมต่อเซิร์ฟเวอร์ไม่ได้');
+        // Only the server refusing the session (auth: true, or "AUTH: ..." thrown) logs out; Google not answering, or the
+        // server failing to read the sheets, keeps the session and reloads.
+        if ((err && err.serverResult && err.serverResult.auth) || /AUTH/.test(String(err && err.message || err))) resetToLogin(); else reloadApp('เชื่อมต่อเซิร์ฟเวอร์ไม่ได้');
       });
     } else {
       render();
