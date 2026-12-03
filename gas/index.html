@@ -650,12 +650,12 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
   /* ---------------------------------------------------------------- */
   var pendingCalls = 0, pendingBlocking = 0;
   var loadingBar = document.getElementById('gsLoadingBar'), topBar = document.getElementById('gsTopBar'), loadingLbl = document.getElementById('gsLoadingLbl');
-  /** Every server call moves the thin line on top; only a save (blocking) also dims the page with a "กำลังบันทึก..." label —
-   *  reading never blocks, the screen shows skeletons or the previous data meanwhile. */
+  /** Every server call moves the thin line on top; a save (blocking) also dims the page with a spinner and a label, as does a
+   *  read that opens a form (opts.block = the label) — other reads never block, the screen shows skeletons or the previous data. */
   function setLoading(on, blocking, label) {
     pendingCalls = Math.max(0, pendingCalls + (on ? 1 : -1));
     if (blocking) pendingBlocking = Math.max(0, pendingBlocking + (on ? 1 : -1));
-    if (on && blocking && label) loadingLbl.textContent = label;
+    if (on && blocking) loadingLbl.textContent = label || 'กำลังบันทึก...';
     loadingBar.classList.toggle('on', pendingBlocking > 0);
     topBar.classList.toggle('on', pendingCalls > 0);
   }
@@ -805,11 +805,12 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
     }
     // once a save of ours is answered — saved, refused or lost — whatever is held may be out of date
     var settle = function () { if (write) { writesInFlight--; swrClear(); } if (sig) delete inflightWrites[sig]; if (key) busyEnd(key); };
-    setLoading(true, write, WRITE_LABELS[fnName]);
+    var blocking = write || !!opts.block;
+    setLoading(true, blocking, opts.block || WRITE_LABELS[fnName]);
     return new Promise(function (resolve, reject) {
       if (!window.google || !window.google.script || !window.google.script.run) {
         // Local dev / preview fallback so this file can be opened outside GAS for a quick visual check.
-        setLoading(false, write); settle();
+        setLoading(false, blocking); settle();
         reject(new Error('google.script.run ไม่พร้อมใช้งาน (ต้องรันผ่าน Apps Script Web App)'));
         return;
       }
@@ -818,7 +819,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
         if (done) return;
         done = true;
         timers.forEach(clearTimeout);
-        setLoading(false, write); settle();
+        setLoading(false, blocking); settle();
         if (!write) readDone();
         (ok ? resolve : reject)(val);
       };
@@ -933,7 +934,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
     suggestCache: { patients: null, stock: null },
     dataV: { master: '', patients: '', stock: '' }, // the server's stamp of each list held (see haveV)
     modal: null, draft: null, portal: null,
-    dash: { data: null, from: (todayStr()).slice(0, 8) + '01', to: todayStr(), sort: { col: 'key', dir: 'desc' } },
+    dash: { data: null, days: null, from: (todayStr()).slice(0, 8) + '01', to: todayStr(), sort: { col: 'key', dir: 'desc' } },
     // Round 15 item 4: "searchSuggest"/"orderSearchSuggest" hold the current
     // suggest-dropdown items for each screen's search box (see SEARCH_SCOPES
     // below) — typing only populates these; the table itself only reloads
@@ -1431,6 +1432,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
     state.screen = 'login'; state.master = null;
     swrClear(); state.suggestCache.patients = null; state.suggestCache.stock = null; // nothing of this session's data stays in memory
     state.pcheck.list = null; state.pcheck.pending = 0;
+    state.dash.days = null; state.dash.data = null;
     render();
   }
 
@@ -1881,12 +1883,95 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
   /* ================================================================== */
   /* DASHBOARD                                                            */
   /* ================================================================== */
-  function loadDash() {
-    var from = state.dash.from, to = state.dash.to;
-    call('getDashboardData', session.token, { dateFrom: from, dateTo: to }).then(function (res) {
-      if (state.dash.from !== from || state.dash.to !== to) return; // the range changed while this was loading
-      state.dash.data = res.data; render();
+  /* DASH-CALC */
+  /** The dashboard for from–to out of the per-day totals of getDashboardDays (dashDays_ in Code.js), with the same formulas the
+   * server used: รายได้ = collected from customers + collected from the sales people; รายจ่าย = ค่าใช้จ่าย + จัดซื้อ + ส่วนแบ่งแพทย์
+   * + ส่วนแบ่งเซลล์; the cards compare with the period of the same length right before; past 62 days the chart goes by month. */
+  function dashCompute(days, from, to, today) {
+    var r2 = function (n) { return Math.round((Number(n) || 0) * 100) / 100; };
+    var span = function (a, b) { var p = a.split('-'), q = b.split('-'); return Math.round((Date.UTC(q[0], q[1] - 1, q[2]) - Date.UTC(p[0], p[1] - 1, p[2])) / 86400000) + 1; };
+    var merge = function (into, map) { for (var k in map || {}) into[k] = (into[k] || 0) + map[k]; };
+    var revenueOf = function (o) { return (o.cr || 0) + (o.si || 0); };
+    var expenseOf = function (o) { var e = (o.ord || 0) + (o.ds || 0) + (o.ss || 0); for (var k in o.exp || {}) e += o.exp[k]; return e; };
+    var NUMS = ['cr', 'proc', 'promo', 'canula', 'drug', 'si', 'ds', 'ss', 'ord'], MAPS = ['exp', 'doc', 'sal', 'prm', 'pay'];
+    var totals = function (a, b) {
+      var t = { exp: {}, doc: {}, sal: {}, prm: {}, pay: {}, patients: {} };
+      NUMS.forEach(function (f) { t[f] = 0; });
+      days.forEach(function (o) {
+        if (o.d < a || o.d > b) return;
+        NUMS.forEach(function (f) { t[f] += o[f] || 0; });
+        MAPS.forEach(function (f) { merge(t[f], o[f]); });
+        (o.pat || []).forEach(function (id) { t.patients[id] = true; });
+      });
+      var expenses = 0;
+      for (var k in t.exp) expenses += t.exp[k];
+      t.totalRevenue = r2(t.cr + t.si);
+      t.totalExpense = r2(expenses + t.ord + t.ds + t.ss);
+      t.profit = r2(t.totalRevenue - t.totalExpense);
+      t.profitPct = t.totalRevenue > 0 ? (t.profit / t.totalRevenue) * 100 : 0;
+      t.customerCount = Object.keys(t.patients).length;
+      t.avgPerPatient = t.customerCount ? r2(t.cr / t.customerCount) : 0; // what one patient paid on average in the period
+      return t;
+    };
+    var chart = function (map) { return Object.keys(map).map(function (k) { return { label: k, value: map[k] }; }).sort(function (x, y) { return y.value - x.value; }); };
+    var cur = totals(from, to);
+    var prevTo = dateShift(from, -1), prevFrom = dateShift(prevTo, -(span(from, to) - 1)), prev = totals(prevFrom, prevTo);
+
+    // every day (or month) of the period is listed, 0 when nothing happened
+    var byMonth = span(from, to) > 62, keyOf = function (d) { return byMonth ? d.substring(0, 7) : d; }, rows = [], at = {};
+    for (var d = from; d <= to; d = dateShift(d, 1)) {
+      var key = keyOf(d);
+      if (!at[key]) { at[key] = { key: key, revenue: 0, expense: 0, profit: 0, cases: 0 }; rows.push(at[key]); }
+      if (rows.length > 400) break;
+    }
+    days.forEach(function (o) {
+      var row = o.d >= from && o.d <= to ? at[keyOf(o.d)] : null;
+      if (row) { row.revenue += revenueOf(o); row.expense += expenseOf(o); row.cases += o.cases || 0; }
     });
+    rows.forEach(function (o) { o.revenue = r2(o.revenue); o.expense = r2(o.expense); o.profit = r2(o.revenue - o.expense); });
+
+    // the last 12 calendar months ending this month, whatever the period
+    var months = [], y = Number(today.slice(0, 4)), m = Number(today.slice(5, 7));
+    for (var i = 11; i >= 0; i--) months.push(new Date(Date.UTC(y, m - 1 - i, 1)).toISOString().slice(0, 7));
+    var byMonthTotal = {};
+    days.forEach(function (o) { var t = byMonthTotal[o.d.substring(0, 7)] || (byMonthTotal[o.d.substring(0, 7)] = { rev: 0, exp: 0 }); t.rev += revenueOf(o); t.exp += expenseOf(o); });
+    var monthly = months.map(function (month) {
+      var t = byMonthTotal[month] || { rev: 0, exp: 0 };
+      return { month: month, revenue: t.rev, expense: t.exp, profit: t.rev - t.exp, profitPct: t.rev > 0 ? ((t.rev - t.exp) / t.rev) * 100 : 0 };
+    });
+
+    // what the clinic collects from customers by kind + from the sales people: the slices add up to รายได้รวม
+    var byType = {
+      'ค่าหัตถการ': cur.proc, 'โปรโมชัน': cur.promo, 'Canula': cur.canula, 'ค่ายา (ซื้อเพิ่ม/ยาทาน)': r2(cur.drug),
+      'รายการอื่นๆ': r2(cur.cr - cur.proc - cur.promo - cur.canula - cur.drug), 'รายได้จากเซลล์ (ยา)': r2(cur.si)
+    };
+    Object.keys(byType).forEach(function (k) { if (!(byType[k] > 0)) delete byType[k]; });
+    var byExpense = {};
+    merge(byExpense, cur.exp);
+    if (cur.ord > 0) byExpense['จัดซื้อ'] = (byExpense['จัดซื้อ'] || 0) + cur.ord;
+    if (cur.ds > 0) byExpense['ส่วนแบ่งแพทย์'] = (byExpense['ส่วนแบ่งแพทย์'] || 0) + cur.ds;
+    if (cur.ss > 0) byExpense['ส่วนแบ่งเซลล์'] = (byExpense['ส่วนแบ่งเซลล์'] || 0) + cur.ss;
+    var pay = {};
+    for (var p in cur.pay) pay[p] = r2(cur.pay[p]);
+
+    var stats = function (t) { return { totalRevenue: t.totalRevenue, totalExpense: t.totalExpense, profit: t.profit, profitPct: t.profitPct, customerCount: t.customerCount, avgPerPatient: t.avgPerPatient }; };
+    return {
+      period: { from: from, to: to },
+      stats: Object.assign(stats(cur), { customerRevenue: r2(cur.cr), salesIncome: r2(cur.si), doctorShare: r2(cur.ds), salesShare: r2(cur.ss) }),
+      prevPeriod: { from: prevFrom, to: prevTo }, prevStats: stats(prev),
+      series: { unit: byMonth ? 'month' : 'day', rows: rows },
+      paymentMix: chart(pay), monthlyTrend: monthly, revenueByType: chart(byType), doctorRevenue: chart(cur.doc),
+      salesRevenue: chart(cur.sal), expenseByCategory: chart(byExpense), promoRevenue: chart(cur.prm)
+    };
+  }
+  /* /DASH-CALC */
+  /** The picked range from what is held. */
+  function showDash() { state.dash.data = dashCompute(state.dash.days, state.dash.from, state.dash.to, todayStr()); render(); }
+  /** Opening the screen / รีเฟรช: what is held shows at once, and the per-day totals are asked for again behind it (the server
+   * keeps them cached until a save changes them). */
+  function loadDash() {
+    if (state.dash.days) showDash();
+    call('getDashboardDays', session.token).then(function (res) { state.dash.days = res.data.days; showDash(); });
   }
   function statCard(icon, label, value) {
     /* Round 12: uniform navy icon circles (matching the theme reference
@@ -1939,8 +2024,9 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
   function setDashRange(from, to) {
     if (!from || !to) return;
     if (from > to) { var x = from; from = to; to = x; }
-    state.dash.from = from; state.dash.to = to; state.dash.data = null;
-    render(); loadDash();
+    state.dash.from = from; state.dash.to = to;
+    if (state.dash.days) { showDash(); return; } // computed from what is held: no server call
+    state.dash.data = null; render(); loadDash();
   }
   function dashPreset(id) { var p = DASH_PRESETS.filter(function (x) { return x.id === id; })[0]; if (p) { var r = p.range(todayStr()); setDashRange(r[0], r[1]); } }
   /** A day "yyyy-MM-dd" or a month "yyyy-MM" → that range. */
@@ -2678,10 +2764,12 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
     }, emptyLineItemGroups(), preselectDocId ? { useWithdraw: true, _preselect: preselectDocId } : {}));
     loadDraftDocs();
   }
+  /* แก้ไข / ชำระ open from the row the list brought (held); otherwise the record is fetched behind a full-page spinner. */
+  var OPENING_RECORD = 'กำลังเปิดบันทึกการรักษา...';
   function editRecordModal(id) {
     var held = heldRow(id);
     if (held) { openRecordForm(held); return; }
-    call('getRecord', session.token, id).then(function (res) { openRecordForm(res.data); });
+    call('getRecord', session.token, id, gsOpts({ block: OPENING_RECORD })).then(function (res) { openRecordForm(res.data); }, function () { /* call() has said why */ });
   }
   /** The edit form of a saved record (d: as getRecord gives it; changed in place into the draft). */
   function openRecordForm(d) {
@@ -4300,7 +4388,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
   function payRecordAction(id) {
     var held = heldRow(id);
     if (held) { openPaymentModal(held); return; }
-    call('getRecord', session.token, id).then(function (res) { openPaymentModal(res.data); });
+    call('getRecord', session.token, id, gsOpts({ block: OPENING_RECORD })).then(function (res) { openPaymentModal(res.data); }, function () { /* call() has said why */ });
   }
   // A bill can be paid with up to 3 methods (e.g. เงินสด 4,000 + โอนเงิน 500): d.payments = [{method, amount}]. With one line the
   // whole bill is on it; with more, the last line's amount is what is left (shown, not typed).
