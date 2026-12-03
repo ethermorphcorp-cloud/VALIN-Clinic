@@ -3407,7 +3407,7 @@ function depositExpired_(lot) {
  */
 function planDeposits_(session, ctx, oldSide, newSide) {
   var sheet = getSheet_(CONFIG.SHEETS.MED_DEPOSITS);
-  var lots = getRows_(sheet).filter(function (r) { return r.PatientID === ctx.patientId; });
+  var lots = getRows_(sheet); // every patient's: a use may take another patient's lot (u.ownerId)
   var byId = {}, changed = {}, added = [];
   lots.forEach(function (l) { byId[l.DepositID] = l; });
   var itemNames = null;
@@ -3415,9 +3415,9 @@ function planDeposits_(session, ctx, oldSide, newSide) {
     if (!itemNames) { itemNames = {}; getRows_(getSheet_(CONFIG.SHEETS.STOCK)).forEach(function (s) { itemNames[s.ItemID] = s.Name; }); }
     return itemNames[itemId] || '';
   };
-  var newLot = function (itemId, expiry, recordId, qty) {
+  var newLot = function (itemId, expiry, recordId, qty, owner) {
     var l = {
-      DepositID: 'DP' + nextSeq_('DEPOSIT', 5), Date: ctx.date || todayStr_(), PatientID: ctx.patientId, PatientName: ctx.patientName || '',
+      DepositID: 'DP' + nextSeq_('DEPOSIT', 5), Date: ctx.date || todayStr_(), PatientID: owner ? owner.ownerId : ctx.patientId, PatientName: owner ? owner.ownerName || '' : ctx.patientName || '',
       ItemName: itemName(itemId), QtyRemaining: 0, CreatedBy: session.username, ItemID: itemId, UpdatedAt: nowStr_(),
       ExpiryDate: expiry || '', RecordID: recordId || '', QtyDeposited: 0
     };
@@ -3426,17 +3426,19 @@ function planDeposits_(session, ctx, oldSide, newSide) {
   };
   var move = function (l, qty) { l.QtyRemaining = round2_((Number(l.QtyRemaining) || 0) + qty); changed[l.DepositID] = l; };
   // The patient's lot of an item that isn't tied to a record (the pre-lot balance rows).
-  var looseLot = function (itemId) {
-    return lots.filter(function (l) { return l.ItemID === itemId && !l.RecordID; })[0] ||
-      lots.filter(function (l) { return l.ItemID === itemId; })[0] || newLot(itemId, '', '', 0);
+  var ownedBy = function (id) { return lots.filter(function (l) { return l.PatientID === id; }); };
+  var looseLot = function (itemId, use) {
+    var owner = use && use.ownerId ? use : null, theirs = ownedBy(owner ? owner.ownerId : ctx.patientId);
+    return theirs.filter(function (l) { return l.ItemID === itemId && !l.RecordID; })[0] ||
+      theirs.filter(function (l) { return l.ItemID === itemId; })[0] || newLot(itemId, '', '', 0, owner);
   };
 
   // 1. Put back what the old version used.
   oldSide.uses.forEach(function (u) {
     if (Array.isArray(u.lots) && u.lots.length) {
-      u.lots.forEach(function (p) { move(byId[p.depositId] || looseLot(u.itemId), Number(p.qty) || 0); });
+      u.lots.forEach(function (p) { move(byId[p.depositId] || looseLot(u.itemId, u), Number(p.qty) || 0); });
     } else {
-      move(looseLot(u.itemId), Number(u.qty) || 0);
+      move(looseLot(u.itemId, u), Number(u.qty) || 0);
     }
   });
 
@@ -3457,7 +3459,7 @@ function planDeposits_(session, ctx, oldSide, newSide) {
   // 3. Take the new uses, earliest expiry first.
   var uses = newSide.uses.map(function (u) {
     var need = Number(u.qty) || 0, taken = [];
-    var avail = lots.filter(function (l) { return l.ItemID === u.itemId && (Number(l.QtyRemaining) || 0) > 0 && !depositExpired_(l); })
+    var avail = ownedBy(u.ownerId || ctx.patientId).filter(function (l) { return l.ItemID === u.itemId && (Number(l.QtyRemaining) || 0) > 0 && !depositExpired_(l); })
       .sort(function (a, b) {
         var ea = dateStr_(a.ExpiryDate) || '9999', eb = dateStr_(b.ExpiryDate) || '9999';
         return ea.localeCompare(eb) || dateStr_(a.Date).localeCompare(dateStr_(b.Date));
@@ -3471,7 +3473,7 @@ function planDeposits_(session, ctx, oldSide, newSide) {
     });
     if (need > 0) {
       var left = round2_((Number(u.qty) || 0) - need);
-      throw ValidationError_('ยาฝาก ' + (u.name || itemName(u.itemId)) + ' ไม่พอ (คงเหลือที่ยังไม่หมดอายุ ' + left + ')');
+      throw ValidationError_('ยาฝาก ' + (u.name || itemName(u.itemId)) + (u.ownerName ? ' ของ ' + u.ownerName : '') + ' ไม่พอ (คงเหลือที่ยังไม่หมดอายุ ' + left + ')');
     }
     return Object.assign({}, u, { lots: taken });
   });
@@ -3549,7 +3551,7 @@ function getDepositMovements(token, id) {
       parseLineItems_(r.DepositUseJSON).forEach(function (u) {
         (u.lots || []).forEach(function (p) {
           var q = Number(p.qty) || 0;
-          if (p.depositId === id && q) { used = round2_(used + q); moves.push({ date: dateStr_(r.Date), sort: '1' + String(r.CreatedAt), label: 'ใช้ยาฝาก', recordId: r.RID, delta: -q }); }
+          if (p.depositId === id && q) { used = round2_(used + q); moves.push({ date: dateStr_(r.Date), sort: '1' + String(r.CreatedAt), label: 'ใช้ยาฝาก' + (r.PatientID !== lot.PatientID ? ' โดย ' + r.PatientName : ''), recordId: r.RID, delta: -q }); }
         });
       });
     });
@@ -3567,6 +3569,72 @@ function getDepositMovements(token, id) {
       deposited: deposited, used: used
     });
     return { ok: true, data: { lot: summary, movements: moves } };
+  });
+}
+
+/**
+ * รายงานการใช้ยาฝาก: one row per use of a ยาฝาก lot by a บันทึกการรักษา; a lot nobody has used is one row with the use
+ * side blank. opts: {dateFrom?, dateTo?, q?}. A row is in the range when the deposit or the use is; q matches the name,
+ * HN or phone of who deposited or who used. remaining is the lot's balance now. Uses saved before lots were kept on the
+ * record cannot be tied to a lot and are not listed.
+ */
+function getDepositReport(token, opts) {
+  return safeCall_(function () {
+    requireAuth_(token, 'staff');
+    opts = opts || {};
+    var from = String(opts.dateFrom || ''), to = String(opts.dateTo || '');
+    if (from) requireDateStr_(from, 'วันที่เริ่มต้น');
+    if (to) requireDateStr_(to, 'วันที่สิ้นสุด');
+    if (from && to && from > to) throw ValidationError_('วันที่เริ่มต้นต้องไม่เกินวันที่สิ้นสุด');
+    var inRange = function (d) { return !!d && (!from || d >= from) && (!to || d <= to); };
+    var patients = {}, units = {}, uses = {};
+    getRows_(getSheet_(CONFIG.SHEETS.PATIENTS)).forEach(function (p) { patients[p.ID] = p; });
+    getRows_(getSheet_(CONFIG.SHEETS.STOCK)).forEach(function (x) { units[x.ItemID] = x.Unit || ''; });
+    var who = function (id, name) {
+      var p = patients[id];
+      return { name: p ? patientFullName_(p) : (name || ''), hn: p ? String(p.HN || '') : '', phone: p ? String(p.Phone || '') : '' };
+    };
+    var q = String(opts.q || '').trim().toLowerCase();
+    var digits = /^[\d\s-]+$/.test(q) ? q.replace(/\D/g, '') : ''; // only a number typed on its own is looked up in the phones
+    var matches = function (w) {
+      return !!w && (w.name.toLowerCase().indexOf(q) > -1 || w.hn.toLowerCase().indexOf(q) > -1 || (!!digits && w.phone.replace(/\D/g, '').indexOf(digits) > -1));
+    };
+    getRows_(getSheet_(CONFIG.SHEETS.RECORDS)).forEach(function (r) {
+      parseLineItems_(r.DepositUseJSON).forEach(function (u) {
+        (u.lots || []).forEach(function (p) {
+          var n = Number(p.qty) || 0;
+          if (!n) return;
+          var list = uses[p.depositId] || (uses[p.depositId] = []);
+          var same = list.filter(function (x) { return x.rid === r.RID; })[0];
+          if (same) same.qty = round2_(same.qty + n);
+          else list.push({ rid: r.RID, date: dateStr_(r.Date), createdAt: String(r.CreatedAt || ''), patientId: r.PatientID, patientName: r.PatientName || '', qty: n });
+        });
+      });
+    });
+    var rows = [];
+    getRows_(getSheet_(CONFIG.SHEETS.MED_DEPOSITS)).forEach(function (lot) {
+      var list = uses[lot.DepositID] || [], date = dateStr_(lot.Date), remaining = Number(lot.QtyRemaining) || 0;
+      var deposited = numOrNull_(lot.QtyDeposited);
+      if (deposited == null) deposited = round2_(list.reduce(function (t, x) { return t + x.qty; }, remaining)); // a lot from before QtyDeposited was kept
+      if (!list.length && !remaining && !deposited) return; // an emptied balance row: nothing to show
+      var owner = who(lot.PatientID, lot.PatientName);
+      list.sort(function (a, b) { return a.date.localeCompare(b.date) || a.createdAt.localeCompare(b.createdAt); });
+      (list.length ? list : [null]).forEach(function (u) {
+        var user = u ? who(u.patientId, u.patientName) : null;
+        if (!(inRange(date) || (u && inRange(u.date)))) return;
+        if (q && !matches(owner) && !matches(user)) return;
+        rows.push({
+          depositId: lot.DepositID, depositDate: date, depositRecordId: lot.RecordID || '', ownerName: owner.name, ownerHn: owner.hn,
+          item: lot.ItemName, unit: units[lot.ItemID] || '', deposited: deposited, remaining: remaining, expired: depositExpired_(lot),
+          useDate: u ? u.date : '', useRecordId: u ? u.rid : '', userName: user ? user.name : '', userHn: user ? user.hn : '', qtyUsed: u ? u.qty : 0
+        });
+      });
+    });
+    // by deposit; the rows of one lot stay together, in the order they were used
+    rows.forEach(function (x, i) { x._i = i; });
+    rows.sort(function (a, b) { return a.depositDate.localeCompare(b.depositDate) || a.depositId.localeCompare(b.depositId) || a._i - b._i; });
+    rows.forEach(function (x) { delete x._i; });
+    return { ok: true, data: { rows: rows } };
   });
 }
 
@@ -3602,7 +3670,16 @@ function saveDeposit(token, payload) {
   });
 }
 
-function saveRecord(token, record) {
+function saveRecord(token, record) { return saveRecord_(token, record, null); }
+
+/**
+ * สร้างบันทึกการรักษาจากใบจัดยานี้: a new ใบจัดยา and the record made from it, saved together — when either is refused
+ * nothing is written. `withdrawal` is as saveMedWithdrawal takes it; `record` as saveRecord takes it, naming the new ใบ's
+ * lines 'pending:<index in withdrawal.lines>'. Returns the record, or {duplicate} for a repeated เลขที่ใบจัดยา.
+ */
+function saveWithdrawalAndRecord(token, withdrawal, record) { return saveRecord_(token, record, withdrawal || {}); }
+
+function saveRecord_(token, record, withdrawal) {
   var result = safeCall_(function () {
     var session = requireAuth_(token, 'staff');
     // Round 14 item 1.1: หมวดหมู่การรักษา field removed from the modal UI —
@@ -3644,7 +3721,7 @@ function saveRecord(token, record) {
     // server-side from the line arrays (never trust a client-sent aggregate).
     // รายการยา (medicineLines_) needs the sheets, so it is built inside the lock.
     var ownMedItems = qtyLines_(record.ownMedItems, !!record.useOwnMed, 'ถือยาเข้า', [], false);
-    var depositUseItems = qtyLines_(record.depositUseItems, !!record.useDepositUse, 'ใช้ยาฝาก', ['itemId'], true);
+    var depositUseItems = qtyLines_(record.depositUseItems, !!record.useDepositUse, 'ใช้ยาฝาก', ['itemId', 'ownerId'], true);
     var messengerItems = qtyLines_(record.messengerItems, !!record.useMessenger, 'Messenger/พัสดุ', ['note'], false);
     var otherGroup = sumLineItems_(record.otherItems, !!record.useOther, 'จำนวนเงินอื่นๆ');
     var otherAmount = otherGroup.total;
@@ -3657,6 +3734,16 @@ function saveRecord(token, record) {
       if (seen) return seen;
       var sheet = getSheet_(CONFIG.SHEETS.RECORDS);
       var isNew = !record.id;
+      var newDoc = null;
+      if (withdrawal) {
+        if (!isNew || withdrawal.id) throw ValidationError_('บันทึกพร้อมกันได้เฉพาะใบจัดยาและบันทึกการรักษาใหม่');
+        newDoc = prepareWithdrawal_(session, withdrawal);
+        if (newDoc.duplicate) return { ok: true, data: { duplicate: newDoc.duplicate } };
+        record = Object.assign({}, record, { withdrawItems: (Array.isArray(record.withdrawItems) ? record.withdrawItems : []).map(function (l) {
+          var m = /^pending:(\d+)$/.exec(String(l && l.withdrawId || ''));
+          return m && newDoc.rows[Number(m[1])] ? Object.assign({}, l, { withdrawId: newDoc.rows[Number(m[1])].WithdrawID }) : l;
+        }) });
+      }
       var patientRows = getRows_(getSheet_(CONFIG.SHEETS.PATIENTS));
       var patient = record.patientId ? patientRows.filter(function (p) { return p.ID === record.patientId; })[0] : null;
       if (record.patientId && !patient) throw ValidationError_('ไม่พบข้อมูลคนไข้ที่เลือก');
@@ -3673,7 +3760,7 @@ function saveRecord(token, record) {
 
       // รายการยาจากใบเบิก — first, because the ใบ decides the sales person of a record that names none.
       var wdById = {};
-      getRows_(getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS)).forEach(function (w) { wdById[w.WithdrawID] = w; });
+      getRows_(getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS)).concat(newDoc ? newDoc.rows : []).forEach(function (w) { wdById[w.WithdrawID] = w; });
       var keepIds = {};
       if (existing && String(existing.SalesID || '') === String(record.salesId || '')) parseLineItems_(existing.WithdrawJSON).forEach(function (l) { keepIds[l.withdrawId] = true; });
       var withdraw = withdrawLines_(record, { wdById: wdById, usage: withdrawUsage_(getRows_(sheet), rid), keepIds: keepIds });
@@ -3788,6 +3875,14 @@ function saveRecord(token, record) {
         WithdrawJSON: JSON.stringify(withdrawItems)
       };
       applyDoctorShares_(obj, doctorShares); // DoctorID/DoctorName/shares/ClinicShare
+      // รายการใช้ยาฝาก: a line may take another patient's ยาฝาก (ownerId); the patient's own lines carry no owner.
+      depositUseItems.forEach(function (l) {
+        if (!l.ownerId || l.ownerId === patient.ID) { delete l.ownerId; return; }
+        var owner = patientRows.filter(function (p) { return p.ID === l.ownerId; })[0];
+        if (!owner) throw ValidationError_('ไม่พบข้อมูลเจ้าของยาฝาก');
+        l.ownerName = (owner.FirstName + ' ' + owner.LastName).trim();
+      });
+      obj.DepositUseJSON = JSON.stringify(depositUseItems);
       if (record.payment) applyPayment_(obj, record.payment);
       obj.VisitStatus = obj.Status === 'paid' ? 'completed' : 'waiting_payment';
 
@@ -3799,6 +3894,7 @@ function saveRecord(token, record) {
         isNew ? { deposits: {}, uses: [] } : recordDepositSide_(existing), recordDepositSide_(obj));
       if (isTrue_(obj.StockApplied)) obj.DepositUseJSON = JSON.stringify(depositPlan.uses);
       applyStockEffects_(session, isNew ? {} : recordStockEffects_(existing), recordStockEffects_(obj), label);
+      if (newDoc) newDoc.commit(); // nothing in it can be refused any more
       if (newPatient) addPatient_(session, newPatient);
       depositPlan.commit();
 
@@ -4212,6 +4308,80 @@ function listMedWithdrawals(token, opts) {
 }
 
 /**
+ * One ใบจัดยา save, inside the caller's lock: checks everything and builds the rows (their ids too) without writing;
+ * commit() writes. Returns {duplicate} when the เลขที่ is already used and that was not accepted, else {batchId, docNo, rows, commit}.
+ */
+function prepareWithdrawal_(session, payload) {
+  var docId = String(payload.id || '');
+  if (docId && session.level !== 'admin') throw ValidationError_('การแก้ไขใบจัดยาต้องใช้สิทธิ์ผู้ดูแลระบบ');
+  requireFields_(payload, { date: 'วันที่', salesId: 'ชื่อเซลล์' });
+  var docNo = String(payload.docNo || '').trim();
+  if (!docNo) throw ValidationError_('กรุณากรอกเลขที่ใบจัดยา');
+  if (docNo.length > 40) throw ValidationError_('เลขที่ใบจัดยายาวเกินไป');
+  requireDateStr_(payload.date, 'วันที่');
+  var lines = (Array.isArray(payload.lines) ? payload.lines : []).filter(function (l) { return l && l.itemId; });
+  if (!lines.length) throw ValidationError_('กรุณาเลือกยาอย่างน้อย 1 รายการ');
+
+  var sheet = getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS);
+  var all = getRows_(sheet);
+  var mine = docId ? all.filter(function (w) { return wdDocId_(w) === docId; }) : [];
+  if (docId && !mine.length) throw ValidationError_('ไม่พบใบจัดยา (อาจถูกลบไปแล้ว)');
+  if (!payload.allowDuplicate) {
+    var other = all.filter(function (w) { return wdDocId_(w) !== docId && wdDocNo_(w).trim().toLowerCase() === docNo.toLowerCase(); })[0];
+    if (other) return { duplicate: { docNo: wdDocNo_(other), date: dateStr_(other.Date), salesName: other.SalesName || '' } };
+  }
+  var sales = getRows_(getSheet_(CONFIG.SHEETS.SALES)).filter(function (s) { return s.SalesID === payload.salesId; })[0];
+  if (!sales) throw ValidationError_('ไม่พบข้อมูลเซลล์ที่เลือก');
+  var usage = withdrawUsage_(getRows_(getSheet_(CONFIG.SHEETS.RECORDS)));
+  if (mine.length && mine[0].SalesID !== sales.SalesID && mine.some(function (w) { return wdTaken_(w, usage) > 0; })) throw ValidationError_('ใบนี้ถูกเบิกแล้ว เปลี่ยนเซลล์ไม่ได้');
+  var stockById = stockRowsById_();
+  var byId = {}, kept = {}, oldEff = {}, newEff = {}, changed = [], added = [];
+  mine.forEach(function (w) { byId[w.WithdrawID] = w; oldEff[w.ItemID] = round2_((oldEff[w.ItemID] || 0) + (Number(w.Qty) || 0) - (Number(w.ReturnedQty) || 0)); });
+  var batchId = (mine[0] && mine[0].BatchID) || 'WB' + nextSeq_('WITHDRAW_BATCH', 5);
+  var common = { Date: payload.date, DocNo: docNo, BatchID: batchId, SalesID: sales.SalesID, SalesName: sales.Name, Note: payload.note || '', PhotoFileIds: JSON.stringify(cleanPhotoIds_(payload.photoFileIds)) };
+  lines.forEach(function (l, i) {
+    var line = ' (บรรทัดที่ ' + (i + 1) + ')';
+    var item = stockById[l.itemId];
+    if (!item || stockTypeOf_(item) !== 'medicine') throw ValidationError_('กรุณาเลือกยาจากรายการสต๊อกยา' + line);
+    var qty = requireNumber_(l.qty, 'จำนวน' + line, { min: 0 });
+    if (!qty) throw ValidationError_('จำนวนต้องมากกว่า 0' + line);
+    var old = l.id ? byId[l.id] : null, returned = 0;
+    if (l.id && (!old || kept[l.id])) throw ValidationError_('ไม่พบรายการในใบจัดยา (อาจถูกลบไปแล้ว)' + line);
+    if (old) {
+      kept[l.id] = true;
+      returned = Number(old.ReturnedQty) || 0;
+      var gone = round2_(wdTaken_(old, usage) + returned);
+      if (old.ItemID !== item.ItemID && gone > 0) throw ValidationError_(old.ItemName + ' ถูกเบิกแล้วหรือคืนแล้ว เปลี่ยนเป็นยาอื่นไม่ได้' + line);
+      if (qty < gone) throw ValidationError_(old.ItemName + ': จำนวนต้องไม่น้อยกว่าที่เบิกแล้วรวมคืนแล้ว (' + gone + ')' + line);
+      var cost = old.ItemID === item.ItemID ? Number(old.UnitCost) || 0 : stockUnitCost_(item);
+      changed.push(Object.assign({}, old, common, { ItemID: item.ItemID, ItemName: item.Name, Qty: qty, UnitCost: cost, Amount: round2_(qty * cost) }));
+    } else {
+      var c = stockUnitCost_(item), first = mine[0] || {};
+      added.push(Object.assign({}, common, {
+        PatientID: first.PatientID || '', PatientName: first.PatientName || '', Phone: first.Phone || '', ItemID: item.ItemID, ItemName: item.Name,
+        Qty: qty, UnitCost: c, Amount: round2_(qty * c), CreatedBy: session.username, CreatedAt: nowStr_(), RecordID: ''
+      }));
+    }
+    newEff[item.ItemID] = round2_((newEff[item.ItemID] || 0) + qty - returned);
+  });
+  var removed = mine.filter(function (w) { return !kept[w.WithdrawID]; });
+  removed.forEach(function (w) { if (wdTaken_(w, usage) > 0) throw ValidationError_(w.ItemName + ' ถูกเบิกแล้ว ลบออกจากใบไม่ได้'); });
+
+  if (added.length) {
+    var ids = nextSeqBlock_('WITHDRAW', added.length, 5);
+    added.forEach(function (w, i) { w.WithdrawID = 'WD' + ids[i]; });
+  }
+  return { batchId: batchId, docNo: docNo, rows: changed.concat(added), commit: function () {
+    applyStockEffects_(session, oldEff, newEff, 'ใบจัดยา ' + docNo + ' · ' + sales.Name, 'withdraw');
+    changed.forEach(function (w) { updateRowByIndex_(sheet, CONFIG.HEADERS.MedWithdrawals, w._row, w); });
+    if (added.length) appendRows_(sheet, CONFIG.HEADERS.MedWithdrawals, added); // all the new lines in one write
+    removed.sort(function (a, b) { return b._row - a._row; }).forEach(function (w) { deleteRowByIndex_(sheet, w._row); });
+    writeAudit_(session, docId ? 'UPDATE' : 'CREATE', 'MedWithdrawal', batchId, docNo + ' · ' + sales.Name + ' x' + lines.length);
+    bumpDashboardCacheVersion_();
+  } };
+}
+
+/**
  * Creates a ใบจัดยา, or (admin) rewrites one. payload: {id? (docId to edit), date, docNo, salesId, note, photoFileIds?,
  * lines: [{id? (existing line), itemId, qty}], allowDuplicate?}. A number another ใบ already has is only warned about:
  * nothing is saved and the result is {duplicate: {docNo, date, salesName}} until it is sent again with allowDuplicate.
@@ -4221,78 +4391,16 @@ function saveMedWithdrawal(token, payload) {
   var result = safeCall_(function () {
     var session = requireAuth_(token, 'staff');
     payload = payload || {};
-    var docId = String(payload.id || '');
-    if (docId && session.level !== 'admin') throw ValidationError_('การแก้ไขใบจัดยาต้องใช้สิทธิ์ผู้ดูแลระบบ');
-    requireFields_(payload, { date: 'วันที่', salesId: 'ชื่อเซลล์' });
-    var docNo = String(payload.docNo || '').trim();
-    if (!docNo) throw ValidationError_('กรุณากรอกเลขที่ใบจัดยา');
-    if (docNo.length > 40) throw ValidationError_('เลขที่ใบจัดยายาวเกินไป');
-    requireDateStr_(payload.date, 'วันที่');
-    var lines = (Array.isArray(payload.lines) ? payload.lines : []).filter(function (l) { return l && l.itemId; });
-    if (!lines.length) throw ValidationError_('กรุณาเลือกยาอย่างน้อย 1 รายการ');
-
     var lock = LockService.getScriptLock();
     lock.waitLock(30000);
     beginWriteScope_();
     try {
       var seen = seenSave_(CONFIG.CACHE.WITHDRAW_KEY_PREFIX, payload.clientKey);
       if (seen) return seen;
-      var sheet = getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS);
-      var all = getRows_(sheet);
-      var mine = docId ? all.filter(function (w) { return wdDocId_(w) === docId; }) : [];
-      if (docId && !mine.length) throw ValidationError_('ไม่พบใบจัดยา (อาจถูกลบไปแล้ว)');
-      if (!payload.allowDuplicate) {
-        var other = all.filter(function (w) { return wdDocId_(w) !== docId && wdDocNo_(w).trim().toLowerCase() === docNo.toLowerCase(); })[0];
-        if (other) return { ok: true, data: { duplicate: { docNo: wdDocNo_(other), date: dateStr_(other.Date), salesName: other.SalesName || '' } } };
-      }
-      var sales = getRows_(getSheet_(CONFIG.SHEETS.SALES)).filter(function (s) { return s.SalesID === payload.salesId; })[0];
-      if (!sales) throw ValidationError_('ไม่พบข้อมูลเซลล์ที่เลือก');
-      var usage = withdrawUsage_(getRows_(getSheet_(CONFIG.SHEETS.RECORDS)));
-      if (mine.length && mine[0].SalesID !== sales.SalesID && mine.some(function (w) { return wdTaken_(w, usage) > 0; })) throw ValidationError_('ใบนี้ถูกเบิกแล้ว เปลี่ยนเซลล์ไม่ได้');
-      var stockById = stockRowsById_();
-      var byId = {}, kept = {}, oldEff = {}, newEff = {}, changed = [], added = [];
-      mine.forEach(function (w) { byId[w.WithdrawID] = w; oldEff[w.ItemID] = round2_((oldEff[w.ItemID] || 0) + (Number(w.Qty) || 0) - (Number(w.ReturnedQty) || 0)); });
-      var batchId = (mine[0] && mine[0].BatchID) || 'WB' + nextSeq_('WITHDRAW_BATCH', 5);
-      var common = { Date: payload.date, DocNo: docNo, BatchID: batchId, SalesID: sales.SalesID, SalesName: sales.Name, Note: payload.note || '', PhotoFileIds: JSON.stringify(cleanPhotoIds_(payload.photoFileIds)) };
-      lines.forEach(function (l, i) {
-        var line = ' (บรรทัดที่ ' + (i + 1) + ')';
-        var item = stockById[l.itemId];
-        if (!item || stockTypeOf_(item) !== 'medicine') throw ValidationError_('กรุณาเลือกยาจากรายการสต๊อกยา' + line);
-        var qty = requireNumber_(l.qty, 'จำนวน' + line, { min: 0 });
-        if (!qty) throw ValidationError_('จำนวนต้องมากกว่า 0' + line);
-        var old = l.id ? byId[l.id] : null, returned = 0;
-        if (l.id && (!old || kept[l.id])) throw ValidationError_('ไม่พบรายการในใบจัดยา (อาจถูกลบไปแล้ว)' + line);
-        if (old) {
-          kept[l.id] = true;
-          returned = Number(old.ReturnedQty) || 0;
-          var gone = round2_(wdTaken_(old, usage) + returned);
-          if (old.ItemID !== item.ItemID && gone > 0) throw ValidationError_(old.ItemName + ' ถูกเบิกแล้วหรือคืนแล้ว เปลี่ยนเป็นยาอื่นไม่ได้' + line);
-          if (qty < gone) throw ValidationError_(old.ItemName + ': จำนวนต้องไม่น้อยกว่าที่เบิกแล้วรวมคืนแล้ว (' + gone + ')' + line);
-          var cost = old.ItemID === item.ItemID ? Number(old.UnitCost) || 0 : stockUnitCost_(item);
-          changed.push(Object.assign({}, old, common, { ItemID: item.ItemID, ItemName: item.Name, Qty: qty, UnitCost: cost, Amount: round2_(qty * cost) }));
-        } else {
-          var c = stockUnitCost_(item), first = mine[0] || {};
-          added.push(Object.assign({}, common, {
-            PatientID: first.PatientID || '', PatientName: first.PatientName || '', Phone: first.Phone || '', ItemID: item.ItemID, ItemName: item.Name,
-            Qty: qty, UnitCost: c, Amount: round2_(qty * c), CreatedBy: session.username, CreatedAt: nowStr_(), RecordID: ''
-          }));
-        }
-        newEff[item.ItemID] = round2_((newEff[item.ItemID] || 0) + qty - returned);
-      });
-      var removed = mine.filter(function (w) { return !kept[w.WithdrawID]; });
-      removed.forEach(function (w) { if (wdTaken_(w, usage) > 0) throw ValidationError_(w.ItemName + ' ถูกเบิกแล้ว ลบออกจากใบไม่ได้'); });
-
-      applyStockEffects_(session, oldEff, newEff, 'ใบจัดยา ' + docNo + ' · ' + sales.Name, 'withdraw');
-      changed.forEach(function (w) { updateRowByIndex_(sheet, CONFIG.HEADERS.MedWithdrawals, w._row, w); });
-      if (added.length) {
-        var ids = nextSeqBlock_('WITHDRAW', added.length, 5);
-        added.forEach(function (w, i) { w.WithdrawID = 'WD' + ids[i]; });
-        appendRows_(sheet, CONFIG.HEADERS.MedWithdrawals, added); // all the new lines in one write
-      }
-      removed.sort(function (a, b) { return b._row - a._row; }).forEach(function (w) { deleteRowByIndex_(sheet, w._row); });
-      writeAudit_(session, docId ? 'UPDATE' : 'CREATE', 'MedWithdrawal', batchId, docNo + ' · ' + sales.Name + ' x' + lines.length);
-      bumpDashboardCacheVersion_();
-      return keepSave_(CONFIG.CACHE.WITHDRAW_KEY_PREFIX, payload.clientKey, { ok: true, data: { docId: batchId, docNo: docNo } });
+      var doc = prepareWithdrawal_(session, payload);
+      if (doc.duplicate) return { ok: true, data: { duplicate: doc.duplicate } };
+      doc.commit();
+      return keepSave_(CONFIG.CACHE.WITHDRAW_KEY_PREFIX, payload.clientKey, { ok: true, data: { docId: doc.batchId, docNo: doc.docNo } });
     } finally {
       endWriteScope_();
       lock.releaseLock();
