@@ -936,6 +936,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
     // app load and only re-fetched after a save/delete touches that entity.
     suggestCache: { patients: null, stock: null },
     dataV: { master: '', patients: '', stock: '' }, // the server's stamp of each list held (see haveV)
+    pendingWd: null, // a new ใบจัดยา held up to a minute so its บันทึกการรักษา can go with it (holdWithdrawal)
     modal: null, draft: null, portal: null,
     dash: { data: null, days: null, from: (todayStr()).slice(0, 8) + '01', to: todayStr(), sort: { col: 'key', dir: 'desc' } },
     // Round 15 item 4: "searchSuggest"/"orderSearchSuggest" hold the current
@@ -949,7 +950,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
     // `procedures` is the รายการหัตถการ tab's full list (filtered/paged client-side).
     stock: { type: 'supply', list: null, page: 1, q: '', category: '', searchSuggest: [], reloading: false, panel: null, procedures: null, procQ: '', procPage: 1 },
     deposits: { list: null, q: '', filter: '', page: 1, panel: null },
-    depReport: { from: todayStr().slice(0, 8) + '01', to: todayStr(), q: '', data: null, shown: null, loading: false, page: 1, seq: 0 },
+    depReport: { from: todayStr().slice(0, 8) + '01', to: todayStr(), q: '', patientId: '', data: null, shown: null, loading: false, page: 1, seq: 0 },
     // Round 19 item 2: `reloading`/`orderReloading` drive a dim-in-place
     // transition on the table (instead of a hard content-swap with zero
     // feedback in between) while a dropdown-filter-triggered reload is in
@@ -1339,7 +1340,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
   }
 
   /* Master data and the stock list are kept in this browser with the server's stamps, so start-up downloads only what changed.
-   * Kept per user and removed at logout; the staff list and the patients never go into it. */
+   * Kept per user and removed at logout; the patients never go into it. */
   var DATA_KEY = 'valin_data';
   function loadLocalData() {
     try {
@@ -1352,23 +1353,15 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
   function saveLocalData() {
     if (!session.user) return; // an answer that arrived after logout
     try {
-      var master = null;
-      if (state.master && state.dataV.master) {
-        master = { v: state.dataV.master, data: Object.assign({}, state.master) };
-        delete master.data.staff; delete master.data.logoUrl;
-      }
       localStorage.setItem(DATA_KEY, JSON.stringify({
-        user: session.user.username, master: master,
+        user: session.user.username,
+        master: state.master && state.dataV.master ? { v: state.dataV.master, data: state.master } : null,
         stock: state.suggestCache.stock && state.dataV.stock ? { v: state.dataV.stock, data: state.suggestCache.stock } : null
       }));
     } catch (e) { /* full / blocked: next start-up downloads them again */ }
   }
-  /** The stamp to send for one list: only when it is really held — an admin's master data includes the staff list, which is not kept. */
-  function haveV(name) {
-    var held = name === 'master' ? state.master : state.suggestCache[name];
-    if (!held || (name === 'master' && session.user && session.user.level === 'admin' && !held.staff)) return '';
-    return state.dataV[name] || '';
-  }
+  /** The stamps to send: only for lists actually held. */
+  function haveV(name) { var held = name === 'master' ? state.master : state.suggestCache[name]; return held ? state.dataV[name] || '' : ''; }
   function applyDataPart(name, part) {
     if (!part || !part.ok) return;
     state.dataV[name] = part.v || '';
@@ -1408,6 +1401,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
     render();
     loadLogo();
     if (state.screen === 'dash') loadDash();
+    sendStoredHeldWd(); // a ใบ still held when the page went
   }
   function refreshPatientsSuggestCache() {
     return call('listAllPatientsLite', session.token, gsOpts({ quiet: true })).then(function (res) {
@@ -1429,13 +1423,18 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
   }
 
   function doLogout() {
-    call('logout', session.token, gsOpts({ quiet: true })).then(resetToLogin, resetToLogin);
+    var out = function () {
+      if (state.pendingWd && state.pendingWd.dup) return; // its เลขที่ is being asked about
+      call('logout', session.token, gsOpts({ quiet: true })).then(resetToLogin, resetToLogin);
+    };
+    flushPendingWd().then(out, out); // a held ใบ goes first (if it cannot, it stays kept and goes at the next start-up)
   }
   function resetToLogin() {
     clearSession();
     try { localStorage.removeItem(DATA_KEY); } catch (e) { /* ignore */ } // the next person starts clean
     state.dataV = { master: '', patients: '', stock: '' }; state.loginBusy = false;
     state.screen = 'login'; state.master = null;
+    if (state.pendingWd) { clearTimeout(state.pendingWd.timer); state.pendingWd = null; } // still in localStorage: sent after the next login
     swrClear(); state.suggestCache.patients = null; state.suggestCache.stock = null; // nothing of this session's data stays in memory
     state.pcheck.list = null; state.pcheck.pending = 0;
     state.dash.days = null; state.dash.data = null;
@@ -1493,11 +1492,15 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
     state.draft = draft || {};
     render();
   }
-  function closeModal() { state.modal = null; state.draft = null; closePortal(); render(); }
+  function closeModal() {
+    var held = state.draft && state.draft._newDoc && state.draft._newDoc.held;
+    state.modal = null; state.draft = null; closePortal(); render();
+    if (held && state.pendingWd === held && !held.sending) flushPendingWd(); // a held ใบ's record form closed unsaved: the ใบ goes alone
+  }
   /** ยกเลิก / ×: a record made from a ใบ that is not saved yet goes back to that ใบ. */
   function cancelModal() {
     var d = state.draft;
-    if (!(state.modal && state.modal.type === 'record' && d && d._newDoc)) { closeModal(); return; }
+    if (!(state.modal && state.modal.type === 'record' && d && d._newDoc) || d._newDoc.held) { closeModal(); return; }
     var wd = d._newDoc.wd;
     wd._record = d;
     closePortal();
@@ -1628,6 +1631,11 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
   function openMedPicker(el) {
     if (!el || !el.id) return;
     var type = el.getAttribute('data-med-pick');
+    if (type === 'drpatient') {
+      var rp = state.depReport;
+      openPortal(el.id, depPatientOptions(rp.patientId && el.value === rp.q ? '' : el.value), applyDepPatient, rp.patientId || '');
+      return;
+    }
     if (type === 'owner') {
       var at = Number(el.getAttribute('data-line')), now = state.draft.depositUseItems[at] || {};
       openPortal(el.id, ownerPickOptions(el.value === now.ownerName ? '' : el.value), function (id) { applyOwnerPick(at, id); }, now.ownerId || '');
@@ -2463,7 +2471,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
       date: todayStr(), patientId: patient.id, patientName: patient.firstName + ' ' + patient.lastName, phone: patient.phone,
       patientNickname: patient.nickname || '',
       serviceCategory: '', detail: '', salesId: '', useCanula: false, canulaAmount: 0,
-      amount: 0, otherAmount: 0, status: 'unpaid', note: '', receiptNo: '',
+      amount: 0, otherAmount: 0, status: 'paid', note: '', receiptNo: '',
       opdImageFileId: '',
       _patientQuery: patient.firstName + ' ' + patient.lastName, _patientSuggest: []
     }, emptyLineItemGroups()));
@@ -2805,7 +2813,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
     openModal('record', Object.assign({
       date: todayStr(), patientId: '', patientName: '', phone: '', patientNickname: '', serviceCategory: '', detail: '',
       salesId: '', useCanula: false, canulaAmount: 0,
-      amount: 0, otherAmount: 0, status: 'unpaid', note: '', receiptNo: '',
+      amount: 0, otherAmount: 0, status: 'paid', note: '', receiptNo: '',
       opdImageFileId: '',
       _patientQuery: '', _patientSuggest: []
     }, emptyLineItemGroups(), preselectDocId ? { useWithdraw: true, _preselect: preselectDocId } : {}, extra));
@@ -4362,7 +4370,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
     return '<div class="modal-actions" style="justify-content:space-between">' +
       '<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap"><div class="modal-actions-total"><span>ยอดรับชำระ</span><b id="recFootTotal">' + money(previewShares(d).totalNet) + '</b></div>' + receipt + '</div>' +
       '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-left:auto">' +
-        '<button class="btn" data-action="close-modal">' + (d._newDoc ? 'กลับไปใบจัดยา' : 'ยกเลิก') + '</button>' +
+        '<button class="btn" data-action="close-modal">' + (d._newDoc && !d._newDoc.held ? 'กลับไปใบจัดยา' : 'ยกเลิก') + '</button>' +
         '<button class="btn btn-primary" data-action="save-modal">บันทึก</button>' +
       '</div>' +
     '</div>';
@@ -4431,13 +4439,16 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
       payload[k] = (payload[k] || []).map(function (l) { var pk = linePack(l); return Object.assign({}, l, { packSize: pk.size, packUnit: pk.unit, smallPrice: pk.size > 1 && l.smallPrice != null ? l.smallPrice : '' }); });
     });
     var print = d.status === 'paid' && d._printReceipt;
-    var nd = d._newDoc;
+    var nd = d._newDoc, held = nd && nd.held;
+    if (held && held.sending) return; // pressed twice: the first answer decides
     payload.clientKey = saveKey(d, nd ? [payload, nd.payload] : payload);
     var asked = askFresh({ patients: !!np });
     payload.want = asked.want;
     var sending = nd ? call('saveWithdrawalAndRecord', session.token, Object.assign({ clientKey: payload.clientKey }, nd.payload), payload) /* the key on both: an unanswered save is sent again */ : call('saveRecord', session.token, payload);
+    if (held) { clearTimeout(held.timer); held.sending = sending.then(function () { return null; }, function () { return null; }); }
     sending.then(function (res) {
       var dup = res.data && res.data.duplicate;
+      if (held) { held.sending = null; if (!dup) dropHeldWd(held); }
       if (dup) {
         Swal.fire({ icon: 'warning', title: 'เลขที่ใบจัดยาซ้ำ', text: 'มีใบเลขที่ ' + dup.docNo + ' อยู่แล้ว (วันที่ ' + dup.date + ' · ' + dup.salesName + ') จะบันทึกด้วยเลขนี้ต่อหรือไม่?', showCancelButton: true, confirmButtonText: 'บันทึกต่อ', cancelButtonText: 'แก้เลขที่' }).then(function (r) {
           if (state.draft !== d) return;
@@ -4454,7 +4465,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
       // only refetches the table's listRecords data.
       afterRecordWrite(applied);
       if (print && res.data) issueReceiptAction(res.data.id);
-    });
+    }, function () { if (held) held.sending = null; /* the form stays open (closing it sends the ใบ alone) */ });
   }
   /** After a record save / payment (applied = what came back with it, see applyFresh): loads only what is on screen and did
    * not come back. Other screens reload when they are opened (goNav). */
@@ -5191,6 +5202,16 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
    *   ประวัติการเบิกใช้ | จำนวนเงิน (admin: total, @ ราคา/หน่วย under it) | จัดการ (once per ใบ).
    * Every cell: 12px padding, top-aligned, a 20px first line, notes 16px under it 4px apart — so every row's first line sits on one baseline.
    */
+  function heldWdHtml() {
+    var P = state.pendingWd;
+    if (!P) return '';
+    return '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 14px;margin-bottom:12px;background:var(--amber-soft);border-radius:var(--r-sm);font-size:13px">' +
+      '<span class="ms" style="color:var(--amber-dark)">schedule_send</span>' +
+      '<div style="flex:1;min-width:220px"><b>รอบันทึก</b> · ใบจัดยา ' + esc(P.payload.docNo) + ' · ' + esc(P.info.salesName || '') + ' · ' + esc((P.info.lines || []).join(', ')) +
+        '<div style="font-size:11.5px;color:var(--muted)">บันทึกพร้อมบันทึกการรักษา หรือระบบบันทึกให้ภายใน 1 นาที</div></div>' +
+      (P.sending ? '<span class="spin"></span>' : '<button class="btn" data-action="wd-held-record"><span class="ms">edit_note</span> สร้างบันทึกการรักษา</button><button class="btn btn-primary" data-action="wd-held-send">บันทึกเลย</button>') +
+    '</div>';
+  }
   function withdrawTemplate() {
     var L = state.withdraw.list, admin = isAdmin();
     var cols = admin ? 6 : 5;
@@ -5224,7 +5245,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
       }).join(''));
     var th = 'padding:12px;white-space:nowrap;vertical-align:bottom';
     var right = th + ';text-align:right';
-    return '' +
+    return heldWdHtml() +
       '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px;align-items:center">' +
         searchScopeBoxHtml('withdraw', '280px') +
         '<button id="ddWdSales" class="btn" data-action="dd-wd-sales">' + esc((wdSalesOptions().filter(function (o) { return o.value === state.withdraw.salesId; })[0] || {}).label || 'เซลล์ทั้งหมด') + ' <span class="ms">expand_more</span></button>' +
@@ -5414,6 +5435,102 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
       lines: lines.map(function (l) { return { id: l.id || '', itemId: withdrawLineItemId(l), qty: withdrawLineQty(l) }; })
     };
   }
+  /* ---- ใบจัดยา held for a minute (WD_HOLD_MS), as on the live app. บันทึก on a new ใบ keeps the save in the browser — and in
+   * localStorage, in case the page goes — so สร้างบันทึกการรักษา right after opens the record form with no server round trip,
+   * and saving that form sends both in one request (saveWithdrawalAndRecord). Otherwise it is sent alone on ภายหลัง, when
+   * the minute is up, when that record form is closed unsaved, on บันทึกเลย, at logout, or at the next start-up. ---- */
+  var WD_HOLD_MS = 60000, WD_HELD_KEY = 'valin_pending_wd';
+  function storeHeldWd() {
+    try {
+      var p = state.pendingWd;
+      if (p) localStorage.setItem(WD_HELD_KEY, JSON.stringify({ payload: p.payload, info: p.info }));
+      else localStorage.removeItem(WD_HELD_KEY);
+    } catch (e) { /* storage blocked: held in memory only */ }
+  }
+  function dropHeldWd(p) { if (state.pendingWd === p) { clearTimeout(p.timer); state.pendingWd = null; storeHeldWd(); } }
+  function holdWithdrawal(payload, info) {
+    var p = { payload: payload, info: info };
+    state.pendingWd = p; storeHeldWd();
+    p.timer = setTimeout(function () { heldTimeUp(p); }, WD_HOLD_MS);
+    render();
+    return p;
+  }
+  function heldFormOpen(p) { return !!(state.modal && state.modal.type === 'record' && state.draft && state.draft._newDoc && state.draft._newDoc.held === p); }
+  function heldTimeUp(p) {
+    if (state.pendingWd !== p || p.dup || heldFormOpen(p)) return; // its record form is open: saving that sends it (closing it does too)
+    flushPendingWd();
+  }
+  /** After a start-up / login: a ใบ held when the page went is sent now. */
+  function sendStoredHeldWd() {
+    if (state.pendingWd) return;
+    var o = null;
+    try { o = JSON.parse(localStorage.getItem(WD_HELD_KEY) || 'null'); } catch (e) { o = null; }
+    if (!o || !o.payload) return;
+    state.pendingWd = { payload: o.payload, info: o.info || { salesName: '', lines: [] } };
+    flushPendingWd();
+  }
+  /** Sends the held ใบ alone; resolves to {docId, docNo} (null if refused, not answered, or its เลขที่ is taken). */
+  function flushPendingWd() {
+    var p = state.pendingWd;
+    if (!p) return Promise.resolve(null);
+    if (p.sending) return p.sending;
+    clearTimeout(p.timer);
+    if (p.dup) { askHeldDocNo(p); return Promise.resolve(null); }
+    p.sending = call('saveMedWithdrawal', session.token, p.payload, gsOpts({ quiet: true })).then(function (res) {
+      p.sending = null;
+      if (res.data && res.data.duplicate) { p.dup = res.data.duplicate; render(); askHeldDocNo(p); return null; }
+      p.result = res.data;
+      dropHeldWd(p);
+      afterWithdrawWrite();
+      toast('success', 'บันทึกใบจัดยา ' + p.payload.docNo + ' แล้ว');
+      return res.data;
+    }, function (err) {
+      p.sending = null;
+      if (err && err.serverResult) { // refused (stock, a deleted item…): nothing was saved — say what, and let it go
+        dropHeldWd(p); render();
+        Swal.fire({ icon: 'error', title: 'บันทึกใบจัดยาไม่สำเร็จ', html: esc(p.payload.docNo) + '<div style="margin:8px 0;font-size:13px">' + (p.info.lines || []).map(esc).join('<br>') + '</div>' + esc(err.message) + '<br>กรุณาจัดยาใหม่อีกครั้ง' });
+        return null;
+      }
+      toast('error', 'ยังบันทึกใบจัดยาไม่ได้ (เซิร์ฟเวอร์ไม่ตอบ) — จะลองใหม่ใน 1 นาที');
+      if (state.pendingWd === p) p.timer = setTimeout(function () { heldTimeUp(p); }, WD_HOLD_MS);
+      render();
+      return null;
+    });
+    render();
+    return p.sending;
+  }
+  /** The เลขที่ turned out to be taken when the held ใบ was sent: keep it, change it, or drop the ใบ. */
+  function askHeldDocNo(p) {
+    Swal.fire({ icon: 'warning', title: 'เลขที่ใบจัดยาซ้ำ', text: 'มีใบเลขที่ ' + p.dup.docNo + ' อยู่แล้ว (วันที่ ' + p.dup.date + ' · ' + p.dup.salesName + ') แก้เลขที่ หรือกดบันทึกด้วยเลขเดิม', input: 'text', inputValue: p.payload.docNo, showCancelButton: true, showDenyButton: true, confirmButtonText: 'บันทึก', denyButtonText: 'ไม่บันทึกใบนี้', cancelButtonText: 'ไว้ก่อน', allowOutsideClick: false }).then(function (r) {
+      if (state.pendingWd !== p) return;
+      if (r.isDenied) { dropHeldWd(p); render(); return; }
+      if (!r.isConfirmed) return; // stays held: บันทึกเลย asks again
+      var no = String(r.value || '').trim() || p.payload.docNo;
+      p.payload = Object.assign({}, p.payload, { docNo: no, allowDuplicate: no === p.payload.docNo, clientKey: newClientKey() });
+      p.dup = null; storeHeldWd();
+      flushPendingWd();
+    });
+  }
+  /** สร้างบันทึกการรักษา for a held ใบ: from the browser while still held; once sent, from the saved ใบ. */
+  function openRecordFromHeld(p) {
+    if (!p) return;
+    if (state.pendingWd === p && !p.sending && !p.dup) {
+      newRecordModal('pending', { date: p.payload.date, salesId: p.payload.salesId, _salesAuto: true, _newDoc: { held: p, payload: p.payload, doc: pendingDoc(p.payload) } });
+      return;
+    }
+    (p.sending || Promise.resolve(p.result)).then(function (data) { data = data || p.result; if (data && data.docId) withdrawToRecord(data.docId); });
+  }
+  /** A ใบ not saved yet, as the record form lists it (its lines are 'pending:<n>'). */
+  function pendingDoc(payload) {
+    var sales = (state.master.sales || []).filter(function (x) { return x.id === payload.salesId; })[0];
+    return {
+      docId: 'pending', docNo: String(payload.docNo).trim(), date: payload.date, salesId: payload.salesId, salesName: sales ? sales.name : '', note: payload.note,
+      lines: payload.lines.map(function (l, i) {
+        var item = medicineStockItem(l.itemId);
+        return { id: 'pending:' + i, itemId: l.itemId, itemName: item ? item.name : '', qty: l.qty, used: 0, returned: 0, remaining: l.qty };
+      })
+    };
+  }
   /**
    * สร้างบันทึกการรักษาจากใบจัดยานี้: the record form opens on the ใบ as typed, nothing saved yet (its lines are 'pending:<n>');
    * บันทึก there saves both. ยกเลิก there comes back to the ใบ, and what was typed on the record is kept (wd._record).
@@ -5421,14 +5538,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
   function recordFromWithdraw() {
     var wd = state.draft, payload = withdrawFormPayload(wd);
     if (!payload) return;
-    var sales = (state.master.sales || []).filter(function (x) { return x.id === payload.salesId; })[0];
-    var newDoc = { wd: wd, payload: payload, doc: {
-      docId: 'pending', docNo: String(payload.docNo).trim(), date: payload.date, salesId: payload.salesId, salesName: sales ? sales.name : '', note: payload.note,
-      lines: payload.lines.map(function (l, i) {
-        var item = medicineStockItem(l.itemId);
-        return { id: 'pending:' + i, itemId: l.itemId, itemName: item ? item.name : '', qty: l.qty, used: 0, returned: 0, remaining: l.qty };
-      })
-    } };
+    var newDoc = { wd: wd, payload: payload, doc: pendingDoc(payload) };
     var rec = wd._record;
     if (!rec) { newRecordModal('pending', { date: payload.date, salesId: payload.salesId, _salesAuto: true, _newDoc: newDoc }); return; }
     var was = rec._newDoc.payload, salesChanged = was.salesId !== payload.salesId, linesChanged = JSON.stringify(was.lines) !== JSON.stringify(payload.lines);
@@ -5444,6 +5554,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
     var payload = withdrawFormPayload(d);
     if (!payload) return;
     payload.allowDuplicate = allowDuplicate === true;
+    if (!d.id) { saveNewWithdrawal(d, payload); return; }
     payload.clientKey = saveKey(d, payload);
     var asked = askFresh();
     payload.want = asked.want;
@@ -5458,6 +5569,24 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
       toast('success', 'บันทึกใบจัดยาแล้ว');
       closeModal();
       afterWithdrawWrite(applyFresh(res, asked));
+    });
+  }
+  /** A new ใบ: held (see holdWithdrawal), then the offer to write its บันทึกการรักษา. One is held at a time. */
+  function saveNewWithdrawal(d, payload) {
+    if (state.pendingWd) { // the one before goes first; if it cannot, this form stays open
+      flushPendingWd().then(function () { if (state.draft === d && !state.pendingWd) saveWithdrawModal(); });
+      return;
+    }
+    payload.clientKey = newClientKey();
+    var sales = (state.master.sales || []).filter(function (x) { return x.id === payload.salesId; })[0];
+    var p = holdWithdrawal(payload, {
+      salesName: sales ? sales.name : '',
+      lines: payload.lines.map(function (l) { var item = medicineStockItem(l.itemId); return (item ? item.name : '') + ' ×' + l.qty; })
+    });
+    closeModal();
+    Swal.fire({ icon: 'success', title: 'จัดยาแล้ว', text: 'ไปบันทึกการรักษาต่อเลยไหม? ใบจัดยาจะบันทึกพร้อมบันทึกการรักษา (ถ้าไม่ทำต่อ ระบบบันทึกใบจัดยาให้ทันที)', showCancelButton: true, confirmButtonText: 'บันทึกการรักษา', cancelButtonText: 'ภายหลัง' }).then(function (r) {
+      if (r.isConfirmed) openRecordFromHeld(p);
+      else if (state.pendingWd === p) flushPendingWd();
     });
   }
   function afterWithdrawWrite(applied) {
@@ -5966,9 +6095,13 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
   function runDepReport() {
     var rp = state.depReport;
     var val = function (id, was) { var el = document.getElementById(id); return el ? el.value : was; };
-    rp.from = val('drFrom', rp.from); rp.to = val('drTo', rp.to); rp.q = String(val('drQ', rp.q)).trim();
+    rp.from = val('drFrom', rp.from); rp.to = val('drTo', rp.to); var typed = String(val('drQ', rp.q)).trim();
+    if (typed !== rp.q) rp.patientId = ''; // typed over a picked name
+    rp.q = typed;
+    if (document.activeElement && document.activeElement.id === 'drQ') document.activeElement.blur(); // else every redraw refocuses the box and opens its list
+    if (state.portal) closePortal();
     if (rp.from && rp.to && rp.from > rp.to) { toast('error', 'วันที่เริ่มต้นต้องไม่เกินวันที่สิ้นสุด'); return; }
-    rp.shown = { from: rp.from, to: rp.to, q: rp.q };
+    rp.shown = { from: rp.from, to: rp.to, q: rp.q, patientId: rp.patientId || '' };
     rp.page = 1;
     loadDepReport();
   }
@@ -5976,7 +6109,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
   function loadDepReport() {
     var rp = state.depReport, f = rp.shown, seq = ++rp.seq;
     rp.loading = true; render();
-    call('getDepositReport', session.token, { dateFrom: f.from, dateTo: f.to, q: f.q }).then(function (res) {
+    call('getDepositReport', session.token, { dateFrom: f.from, dateTo: f.to, q: f.q, patientId: f.patientId }).then(function (res) {
       if (seq !== rp.seq) return;
       rp.loading = false; rp.data = res.data; render();
     }, function () { if (seq === rp.seq) { rp.loading = false; render(); } });
@@ -5986,9 +6119,33 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
     return '<div style="white-space:nowrap">' + esc(date) + '</div>' +
       (rid ? '<a href="javascript:void(0)" data-action="view-record" data-arg="' + esc(rid) + '" style="color:var(--accent);text-decoration:none;font-size:12px">' + esc(rid) + '</a>' : '<span style="color:var(--muted);font-size:12px">ไม่มีเลขที่</span>');
   }
-  function depQtyHtml(r) {
-    var unit = r.unit ? ' ' + esc(r.unit) : '';
-    return '<div style="white-space:nowrap">ฝาก ' + esc(r.deposited) + unit + '</div>' + (r.useRecordId ? '<div style="white-space:nowrap;font-weight:600">ใช้ ' + esc(r.qtyUsed) + unit + '</div>' : '');
+  /** An HN as shown: labelled once (some are stored with the letters already). */
+  function hnText(hn) { return !hn ? '' : /^hn/i.test(hn) ? String(hn) : 'HN ' + hn; }
+  /** Rows of one deposit (date, record, depositor) and of one lot are next to each other: these key them. */
+  function depGroupKey(r) { return [r.depositDate, r.depositRecordId, r.ownerName, r.ownerHn].join('|'); }
+  /** For each row, how many rows its deposit cells (group) and its lot cells (lot) cover; 0 = covered by the row above. */
+  function depSpans(rows) {
+    var out = rows.map(function () { return { group: 0, lot: 0 }; }), g = 0, l = 0;
+    rows.forEach(function (r, i) {
+      if (i === 0 || depGroupKey(r) !== depGroupKey(rows[i - 1])) g = i;
+      if (i === 0 || g === i || r.depositId !== rows[i - 1].depositId) l = i;
+      out[g].group++; out[l].lot++;
+    });
+    return out;
+  }
+  /** The PDF's version of the merging, done on the laid-out table so it holds for whatever rows a page got: a cell with the
+   * same data-merge as the one above it joins it. */
+  function mergeCells(table) {
+    if (!table || !table.tBodies[0]) return;
+    var heads = {};
+    [].slice.call(table.tBodies[0].rows).forEach(function (tr) {
+      var next = {};
+      [].slice.call(tr.querySelectorAll('td[data-merge]')).forEach(function (cell) {
+        var key = cell.getAttribute('data-merge'), head = heads[key];
+        if (head) { head.rowSpan += 1; next[key] = head; cell.remove(); } else next[key] = cell;
+      });
+      heads = next;
+    });
   }
   /** The lot as it is now: คงเหลือ n, or หมดแล้ว. */
   function depStatusHtml(r) {
@@ -6002,7 +6159,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
     var filterBar = '<div class="card" style="border:1px solid var(--border);border-radius:var(--r);padding:14px 16px;margin-bottom:14px;display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap">' +
       '<div style="width:170px">' + lbl('ตั้งแต่วันที่') + dateInputHtml({ id: 'drFrom', value: rp.from }) + '</div>' +
       '<div style="width:170px">' + lbl('ถึงวันที่') + dateInputHtml({ id: 'drTo', value: rp.to }) + '</div>' +
-      '<div style="min-width:220px;flex:1">' + lbl('คนไข้ (ผู้ฝาก หรือ ผู้ใช้)') + '<input type="search" id="drQ" autocomplete="off" value="' + esc(rp.q) + '" placeholder="ค้นหาชื่อคนไข้ / HN / เบอร์โทร" style="' + inputStyle + '"></div>' +
+      '<div style="min-width:220px;flex:1">' + lbl('คนไข้ (ผู้ฝาก หรือ ผู้ใช้)') + '<input type="text" id="drQ" data-med-pick="drpatient" autocomplete="off" value="' + esc(rp.q) + '" placeholder="คนไข้ทุกคน · พิมพ์ชื่อ / HN / เบอร์โทร" style="' + inputStyle + '"></div>' +
       '<button class="btn btn-primary" data-action="run-dep-report"' + (rp.loading ? ' disabled' : '') + '>' + (rp.loading ? '<span class="spin"></span>' : '<span class="ms">assessment</span>') + ' ดูรายงาน</button>' +
       (D && D.rows.length && !rp.loading ? '<button class="btn" data-action="report-dep-pdf"><span class="ms">picture_as_pdf</span> ดาวน์โหลด PDF</button>' : '') +
     '</div>';
@@ -6010,18 +6167,42 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
       return filterBar + '<div class="card" style="border:1px solid var(--border);border-radius:var(--r)"><div class="empty-state" style="padding:40px">' +
         (rp.loading ? skelBlock(7) : 'เลือกช่วงวันที่ หรือค้นหาคนไข้ แล้วกด "ดูรายงาน"') + '</div></div>';
     }
-    var pg = localPage(D.rows, rp.page), td = '<td style="padding:10px 12px;vertical-align:top">';
-    var name = function (n, hn) { return n ? '<div>' + esc(n) + '</div>' + (hn ? '<div style="font-size:11.5px;color:var(--muted)">' + esc(hn) + '</div>' : '') : '<span style="color:var(--muted)">-</span>'; };
-    var rows = !D.rows.length ? '<tr><td colspan="7" class="empty-state">ไม่พบรายการยาฝากตามที่เลือก</td></tr>' :
-      pg.items.map(function (r) {
-        return '<tr>' + td + depRecordCell(r.depositDate, r.depositRecordId) + '</td>' + td + name(r.ownerName, r.ownerHn) + '</td>' + td + esc(r.item) + '</td>' +
-          td + depQtyHtml(r) + '</td>' + td + name(r.userName, r.userHn) + '</td>' + td + depRecordCell(r.useDate, r.useRecordId) + '</td>' + td + depStatusHtml(r) + '</td></tr>';
+    var pg = localPage(D.rows, rp.page), spans = depSpans(pg.items);
+    var cell = function (html, span, merged) {
+      return '<td' + (span > 1 ? ' rowspan="' + span + '"' : '') + ' style="padding:10px 12px;vertical-align:top' + (merged ? ';border-right:1px solid var(--border)' : '') + '">' + html + '</td>';
+    };
+    var name = function (n, hn) { return n ? '<div>' + esc(n) + '</div>' + (hn ? '<div style="font-size:11.5px;color:var(--muted)">' + esc(hnText(hn)) + '</div>' : '') : '<span style="color:var(--muted)">-</span>'; };
+    var qty = function (n, unit) { return '<span style="white-space:nowrap">' + esc(n) + (unit ? ' ' + esc(unit) : '') + '</span>'; };
+    var rows = !D.rows.length ? '<tr><td colspan="8" class="empty-state">ไม่พบรายการยาฝากตามที่เลือก</td></tr>' :
+      pg.items.map(function (r, i) {
+        var s = spans[i];
+        return '<tr>' +
+          (s.group ? cell(depRecordCell(r.depositDate, r.depositRecordId), s.group, true) + cell(name(r.ownerName, r.ownerHn), s.group, true) : '') +
+          (s.lot ? cell(esc(r.item), s.lot, true) + cell(qty(r.deposited, r.unit), s.lot, true) : '') +
+          cell(name(r.userName, r.userHn)) + cell(depRecordCell(r.useDate, r.useRecordId)) +
+          cell(r.useRecordId ? '<b>' + qty(r.qtyUsed, r.unit) + '</b>' : '<span style="color:var(--muted)">-</span>') +
+          (s.lot ? cell(depStatusHtml(r), s.lot) : '') + '</tr>';
       }).join('');
-    var head = ['วันที่ · เลขที่บันทึก (ฝาก)', 'ชื่อคนไข้ที่ฝาก', 'รายการยา', 'จำนวน (หน่วย)', 'ชื่อคนไข้ที่ใช้', 'วันที่ · เลขที่บันทึก (ใช้)', 'สถานะ'];
-    return filterBar + listCardWrap('<div style="overflow-x:auto"><table class="table stock-table" style="width:100%;border-collapse:collapse">' +
+    var head = ['วันที่ · เลขที่บันทึก (ฝาก)', 'ชื่อคนไข้ที่ฝาก', 'รายการยา', 'จำนวนที่ฝาก', 'ชื่อคนไข้ที่ใช้', 'วันที่ · เลขที่บันทึก (ใช้)', 'จำนวนที่ใช้', 'สถานะ'];
+    return filterBar + listCardWrap('<div style="overflow-x:auto"><table class="table stock-table dep-report" style="width:100%;border-collapse:collapse">' +
       '<thead><tr style="text-align:left;font-size:12px;color:var(--muted);background:var(--hover-bg)">' + head.map(function (h) { return '<th style="' + RP_TH + '">' + h + '</th>'; }).join('') +
       '</tr></thead><tbody>' + rows + '</tbody></table></div>', rp.loading) + localPagerHtml(pg, 'depReport') +
       '<div style="font-size:11.5px;color:var(--muted);margin-top:8px">หนึ่งแถวต่อการใช้หนึ่งครั้ง · ช่วงวันที่ดูทั้งวันที่ฝากและวันที่ใช้ · สถานะคือยอดคงเหลือตอนนี้ของยาที่ฝากครั้งนั้น</div>';
+  }
+  /* ---- คนไข้: a list that is searched by typing; a pick filters by that patient, text left unpicked searches as typed ---- */
+  function depPatientOptions(q) {
+    var ql = String(q || '').trim();
+    var found = (state.suggestCache.patients || []).filter(function (p) { return !ql || patientMatches(p, ql); }).slice(0, 30);
+    return (ql ? [] : [{ value: '', label: 'คนไข้ทุกคน' }]).concat(found.map(function (p) {
+      return { value: p.id, label: p.firstName + ' ' + p.lastName, sub: (p.hn ? hnText(p.hn) + ' · ' : '') + p.phone };
+    }));
+  }
+  function applyDepPatient(id) {
+    var p = (state.suggestCache.patients || []).filter(function (x) { return x.id === id; })[0];
+    state.depReport.patientId = p ? p.id : '';
+    state.depReport.q = p ? p.firstName + ' ' + p.lastName + (p.hn ? ' (' + hnText(p.hn) + ')' : '') : '';
+    render();
+    closePortal(); // the redraw puts focus back in the box, which would open the list again
   }
   function openDepReportPdf() {
     var rp = state.depReport, D = rp.data, f = rp.shown;
@@ -6087,7 +6268,10 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
       if (p > 0) while (t.previousElementSibling) t.previousElementSibling.remove(); // heading: page 1 only
       if (p < ranges.length - 1) t.nextElementSibling.remove();                      // totals: last page only
       if (rg[0] === rg[1]) t.remove();
-      else [].slice.call(t.tBodies[0].rows).forEach(function (r, i) { if (i < rg[0] || i >= rg[1]) r.remove(); });
+      else {
+        [].slice.call(t.tBodies[0].rows).forEach(function (r, i) { if (i < rg[0] || i >= rg[1]) r.remove(); });
+        mergeCells(t); // after the cut, so a page that starts inside a deposit shows its cells again
+      }
       return el;
     });
   }
@@ -6173,13 +6357,14 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
       ];
     } else if (kind === 'deposit') {
       var two = function (top, sub) { return esc(top || '-') + (sub ? '<div style="font-size:9px;color:' + muted + '">' + esc(sub) + '</div>' : ''); };
-      table = '<thead><tr>' + th('วันที่ · เลขที่ (ฝาก)', false, '13%') + th('คนไข้ที่ฝาก', false, '17%') + th('รายการยา') + th('จำนวน', false, '13%') + th('คนไข้ที่ใช้', false, '17%') + th('วันที่ · เลขที่ (ใช้)', false, '13%') + th('สถานะ', false, '11%') + '</tr></thead><tbody>' +
+      var dc = function (html, merge) { return '<td' + (merge ? ' data-merge="' + esc(merge) + '"' : '') + ' style="padding:6px 7px;vertical-align:top;border:1px solid ' + line + '">' + html + '</td>'; };
+      table = '<thead><tr>' + th('วันที่ · เลขที่ (ฝาก)', false, '12%') + th('คนไข้ที่ฝาก', false, '16%') + th('รายการยา') + th('จำนวนที่ฝาก', false, '10%') + th('คนไข้ที่ใช้', false, '16%') + th('วันที่ · เลขที่ (ใช้)', false, '12%') + th('จำนวนที่ใช้', false, '10%') + th('สถานะ', false, '12%') + '</tr></thead><tbody>' +
         D.rows.map(function (r) {
-          var unit = r.unit ? ' ' + r.unit : '';
-          return '<tr style="border-top:1px solid ' + line + '">' + td(two(r.depositDate, r.depositRecordId)) + td(two(r.ownerName, r.ownerHn)) + td(esc(r.item)) +
-            td(esc('ฝาก ' + r.deposited + unit) + (r.useRecordId ? '<div style="font-weight:700">' + esc('ใช้ ' + r.qtyUsed + unit) + '</div>' : '')) +
-            td(two(r.userName, r.userHn)) + td(two(r.useDate, r.useRecordId)) +
-            td(esc(r.remaining > 0 ? 'คงเหลือ ' + r.remaining + unit : 'หมดแล้ว') + (r.remaining > 0 && r.expired ? '<div style="font-size:9px;color:#C0392B">หมดอายุ</div>' : '')) + '</tr>';
+          var unit = r.unit ? ' ' + r.unit : '', g = depGroupKey(r), l = r.depositId;
+          return '<tr>' + dc(two(r.depositDate, r.depositRecordId), 'd|' + g) + dc(two(r.ownerName, hnText(r.ownerHn)), 'p|' + g) +
+            dc(esc(r.item), 'i|' + l) + dc(esc(r.deposited + unit), 'q|' + l) +
+            dc(two(r.userName, hnText(r.userHn))) + dc(two(r.useDate, r.useRecordId)) + dc(r.useRecordId ? '<b>' + esc(r.qtyUsed + unit) + '</b>' : '-') +
+            dc('<span style="white-space:nowrap">' + esc(r.remaining > 0 ? 'คงเหลือ ' + r.remaining + unit : 'หมดแล้ว') + '</span>' + (r.remaining > 0 && r.expired ? '<div style="font-size:9px;color:#C0392B">หมดอายุ</div>' : ''), 's|' + l) + '</tr>';
         }).join('') + '</tbody>';
     } else {
       table = '<thead><tr>' + th('วันที่', false, '12%') + th('ชื่อคนไข้', false, '20%') + th('ชื่อเซลล์', false, '15%') + th('รายละเอียด (ตามใบเสร็จ)') + th('จำนวนเงิน', true, '14%') + '</tr></thead><tbody>' +
@@ -6191,8 +6376,20 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
         '<tr style="background:' + soft + ';border-top:1px solid ' + line + ';font-weight:700"><td colspan="4" style="padding:7px 8px;text-align:right">รวม ' + D.rows.length + ' รายการ</td>' + td(baht(D.totalAmount), true) + '</tr></tbody>';
       totals = [['ยอดรวม (บาท)', D.totalAmount]];
     }
-    var totalBox = kind === 'deposit' ? '<div style="text-align:right;margin-top:10px;font-size:11px;color:' + muted + '">รวม ' + D.rows.length + ' แถว</div>' : '<div style="display:flex;justify-content:flex-end;margin-top:12px">' +
-      '<div style="width:340px;border:1px solid ' + line + ';border-radius:8px;overflow:hidden">' +
+    // More than one เซลล์: each one's totals, left of the grand totals (same three figures).
+    var salesSum = '';
+    if (isSales && (D.bySales || []).length > 1) {
+      var sc = function (v, right, extra) { return '<td style="padding:5px 8px;border-top:1px solid ' + line + ';text-align:' + (right ? 'right;white-space:nowrap' : 'left') + (extra || '') + '">' + v + '</td>'; };
+      var sh = function (t, right) { return '<th style="padding:6px 8px;font-size:9px;font-weight:600;color:' + muted + ';background:' + soft + ';text-align:' + (right ? 'right' : 'left') + '">' + t + '</th>'; };
+      salesSum = '<div style="flex:1;min-width:0;border:1px solid ' + line + ';border-radius:8px;overflow:hidden"><table style="width:100%;border-collapse:collapse;font-size:10px">' +
+        '<thead><tr>' + sh('สรุปยอดรวมแต่ละเซลล์') + sh('เรียกเก็บจากเซลล์', true) + sh('เก็บเงินลูกค้า', true) + sh('ยอดสุทธิ', true) + '</tr></thead><tbody>' +
+        D.bySales.map(function (b) {
+          var net = Math.round(((Number(b.rate) || 0) - (Number(b.customer) || 0)) * 100) / 100;
+          return '<tr>' + sc(esc(b.salesName)) + sc(baht(b.rate), true) + sc(baht(b.customer), true) + sc(baht(net), true, ';font-weight:700' + (net < 0 ? ';color:#C0392B' : '')) + '</tr>';
+        }).join('') + '</tbody></table></div>';
+    }
+    var totalBox = kind === 'deposit' ? '<div style="text-align:right;margin-top:10px;font-size:11px;color:' + muted + '">รวม ' + D.rows.length + ' แถว</div>' : '<div style="display:flex;justify-content:flex-end;align-items:flex-start;gap:12px;margin-top:12px">' + salesSum +
+      '<div style="flex:none;width:' + (salesSum ? 290 : 340) + 'px;border:1px solid ' + line + ';border-radius:8px;overflow:hidden">' +
         totals.map(function (t, i) {
           var last = i === totals.length - 1;
           var lastBg = Math.round((Number(t[1]) || 0) * 100) < 0 ? '#C0392B' : navy; // a negative total (e.g. ยอดสุทธิ) shows in red
@@ -6267,6 +6464,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
           '</div>' +
         '</div>' +
       '</div>';
+    mergeCells(document.querySelector('#pdfPreviewPage table'));
     fitPdfPreview();
   }
   /** Scales the page down to the available width (never up). */
@@ -7610,6 +7808,8 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
         break;
       }
       case 'logout': doLogout(); break;
+      case 'wd-held-record': openRecordFromHeld(state.pendingWd); break;
+      case 'wd-held-send': flushPendingWd(); break;
       case 'user-menu':
         openPortal('userMenuTrigger', [
           { value: 'change-password', label: 'เปลี่ยนรหัสผ่าน' },
@@ -7860,7 +8060,8 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
   var DISPENSE_FIELD_RE = /^(medicineItems|chargedMedItems)\.(\d+)\.(qtyDispensed|qtyUsed|unitPrice|smallPrice)$/;
   document.addEventListener('input', function (ev) {
     var el = ev.target;
-    if (ev.isTrusted && el.hasAttribute && el.hasAttribute('data-med-pick') && state.draft) openMedPicker(el); // typing narrows the list
+    if (el.id === 'drQ') { state.depReport.q = el.value; state.depReport.patientId = ''; }
+    if (ev.isTrusted && el.hasAttribute && el.hasAttribute('data-med-pick') && (state.draft || el.id === 'drQ')) openMedPicker(el); // typing narrows the list
     var bindPath = el.getAttribute && el.getAttribute('data-bind');
     if (!bindPath || !state.draft) return;
     var moneyField = isMoneyBindPath(bindPath);
@@ -8060,7 +8261,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
   // reformatting never fights the caret position while typing.
   document.addEventListener('focusin', function (ev) {
     if (ev.target.hasAttribute && ev.target.hasAttribute('data-med-pick')) openMedPicker(ev.target);
-    if (ev.target.getAttribute && ev.target.getAttribute('data-med-pick') === 'owner') ev.target.select(); // typing replaces the name
+    if (ev.target.getAttribute && /^(owner|drpatient)$/.test(ev.target.getAttribute('data-med-pick'))) ev.target.select(); // typing replaces the name
   });
   // Stock-name pickers: Escape/Tab close the list, Enter takes the first match (like picking it).
   document.addEventListener('keydown', function (ev) {

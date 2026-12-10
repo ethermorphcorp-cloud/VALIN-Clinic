@@ -3574,8 +3574,8 @@ function getDepositMovements(token, id) {
 
 /**
  * รายงานการใช้ยาฝาก: one row per use of a ยาฝาก lot by a บันทึกการรักษา; a lot nobody has used is one row with the use
- * side blank. opts: {dateFrom?, dateTo?, q?}. A row is in the range when the deposit or the use is; q matches the name,
- * HN or phone of who deposited or who used. remaining is the lot's balance now. Uses saved before lots were kept on the
+ * side blank. opts: {dateFrom?, dateTo?, patientId?, q?}. A row is in the range when the deposit or the use is; patientId
+ * (picked from the list) keeps who that patient deposited or used, else q matches the name, HN or phone of either. remaining is the lot's balance now. Uses saved before lots were kept on the
  * record cannot be tied to a lot and are not listed.
  */
 function getDepositReport(token, opts) {
@@ -3594,7 +3594,8 @@ function getDepositReport(token, opts) {
       var p = patients[id];
       return { name: p ? patientFullName_(p) : (name || ''), hn: p ? String(p.HN || '') : '', phone: p ? String(p.Phone || '') : '' };
     };
-    var q = String(opts.q || '').trim().toLowerCase();
+    var pid = String(opts.patientId || '');
+    var q = pid ? '' : String(opts.q || '').trim().toLowerCase();
     var digits = /^[\d\s-]+$/.test(q) ? q.replace(/\D/g, '') : ''; // only a number typed on its own is looked up in the phones
     var matches = function (w) {
       return !!w && (w.name.toLowerCase().indexOf(q) > -1 || w.hn.toLowerCase().indexOf(q) > -1 || (!!digits && w.phone.replace(/\D/g, '').indexOf(digits) > -1));
@@ -3622,17 +3623,21 @@ function getDepositReport(token, opts) {
       (list.length ? list : [null]).forEach(function (u) {
         var user = u ? who(u.patientId, u.patientName) : null;
         if (!(inRange(date) || (u && inRange(u.date)))) return;
+        if (pid && lot.PatientID !== pid && !(u && u.patientId === pid)) return;
         if (q && !matches(owner) && !matches(user)) return;
         rows.push({
-          depositId: lot.DepositID, depositDate: date, depositRecordId: lot.RecordID || '', ownerName: owner.name, ownerHn: owner.hn,
+          depositId: lot.DepositID, depositDate: date, depositRecordId: lot.RecordID || '', ownerId: lot.PatientID || '', ownerName: owner.name, ownerHn: owner.hn,
           item: lot.ItemName, unit: units[lot.ItemID] || '', deposited: deposited, remaining: remaining, expired: depositExpired_(lot),
           useDate: u ? u.date : '', useRecordId: u ? u.rid : '', userName: user ? user.name : '', userHn: user ? user.hn : '', qtyUsed: u ? u.qty : 0
         });
       });
     });
-    // by deposit; the rows of one lot stay together, in the order they were used
+    // by deposit date, patient and record, so the page can merge their cells; the rows of one lot stay in the order they were used
     rows.forEach(function (x, i) { x._i = i; });
-    rows.sort(function (a, b) { return a.depositDate.localeCompare(b.depositDate) || a.depositId.localeCompare(b.depositId) || a._i - b._i; });
+    rows.sort(function (a, b) {
+      return a.depositDate.localeCompare(b.depositDate) || String(a.ownerId).localeCompare(String(b.ownerId)) || String(a.depositRecordId).localeCompare(String(b.depositRecordId)) ||
+        a.depositId.localeCompare(b.depositId) || a._i - b._i;
+    });
     rows.forEach(function (x) { delete x._i; });
     return { ok: true, data: { rows: rows } };
   });
@@ -3737,6 +3742,8 @@ function saveRecord_(token, record, withdrawal) {
       var newDoc = null;
       if (withdrawal) {
         if (!isNew || withdrawal.id) throw ValidationError_('บันทึกพร้อมกันได้เฉพาะใบจัดยาและบันทึกการรักษาใหม่');
+        // sent alone already (the browser held it, then sent it and lost the answer): don't make a second ใบ
+        if (seenSave_(CONFIG.CACHE.WITHDRAW_KEY_PREFIX, withdrawal.clientKey)) throw ValidationError_('ใบจัดยานี้บันทึกไปแล้ว — ปิดฟอร์มนี้ แล้วสร้างบันทึกการรักษาจากใบในรายการ');
         newDoc = prepareWithdrawal_(session, withdrawal);
         if (newDoc.duplicate) return { ok: true, data: { duplicate: newDoc.duplicate } };
         record = Object.assign({}, record, { withdrawItems: (Array.isArray(record.withdrawItems) ? record.withdrawItems : []).map(function (l) {
@@ -3894,7 +3901,10 @@ function saveRecord_(token, record, withdrawal) {
         isNew ? { deposits: {}, uses: [] } : recordDepositSide_(existing), recordDepositSide_(obj));
       if (isTrue_(obj.StockApplied)) obj.DepositUseJSON = JSON.stringify(depositPlan.uses);
       applyStockEffects_(session, isNew ? {} : recordStockEffects_(existing), recordStockEffects_(obj), label);
-      if (newDoc) newDoc.commit(); // nothing in it can be refused any more
+      if (newDoc) {
+        newDoc.commit(); // nothing in it can be refused any more
+        keepSave_(CONFIG.CACHE.WITHDRAW_KEY_PREFIX, withdrawal.clientKey, { ok: true, data: { docId: newDoc.batchId, docNo: newDoc.docNo } });
+      }
       if (newPatient) addPatient_(session, newPatient);
       depositPlan.commit();
 
@@ -6850,10 +6860,11 @@ function sendLineDailySummary(token, dateStr) {
     var summary = computeDailySummaryDetail_(date);
     var clinicName = getClinicName_();
     var message = buildLineSummaryMessage_(summary, clinicName);
+    // The day's stock changes (when there are any) go first, the daily summary last.
     var messages = [message];
     try {
       var moves = dayStockMoves_(date);
-      if (moves.length) messages.push(buildStockChangeMessage_({ title: 'สต๊อกที่มีการเปลี่ยนแปลงวันนี้', sub: 'รับ = ตรวจรับใบสั่งซื้อ · ใช้ = การรักษา/จัดยา · ปรับ = ปรับ/อัพเดตสต๊อก', date: date, moves: moves }, clinicName));
+      if (moves.length) messages.unshift(buildStockChangeMessage_({ title: 'สต๊อกที่มีการเปลี่ยนแปลงวันนี้', sub: 'รับ = ตรวจรับใบสั่งซื้อ · ใช้ = การรักษา/จัดยา · ปรับ = ปรับ/อัพเดตสต๊อก', date: date, moves: moves }, clinicName));
     } catch (e) { console.error('stock-change message: ' + e); }
 
     // LINE's multicast endpoint accepts up to 500 user ids in a single
@@ -6868,7 +6879,7 @@ function sendLineDailySummary(token, dateStr) {
     writeAudit_(session, 'LINE_PUSH', 'Summary', date, 'to ' + targetIds.length + ' admin(s): ' + targetNames.join(', '));
     return {
       ok: true,
-      message: 'ส่งสรุปยอดประจำวัน' + (messages.length > 1 ? ' และสต๊อกที่มีการเปลี่ยนแปลง' : '') + 'ไปยัง LINE เรียบร้อยแล้ว (' + targetIds.length + ' คน: ' + targetNames.join(', ') + ')',
+      message: 'ส่ง' + (messages.length > 1 ? 'สต๊อกที่มีการเปลี่ยนแปลง และ' : '') + 'สรุปยอดประจำวันไปยัง LINE เรียบร้อยแล้ว (' + targetIds.length + ' คน: ' + targetNames.join(', ') + ')',
       recipientCount: targetIds.length,
       recipientNames: targetNames
     };
