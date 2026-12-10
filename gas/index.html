@@ -2746,8 +2746,9 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
         // The whole row opens the record's details in the right-hand panel; the จัดการ button has its own action.
         return '<tr data-action="records-row" data-arg="' + esc(r.id) + '" style="cursor:pointer' + (openId === r.id ? ';background:var(--hover-bg)' : '') + '">' +
           '<td style="padding:10px 12px;white-space:nowrap">' + esc(r.date) + '</td>' +
-          '<td style="white-space:nowrap">' + (r.hn ? esc(r.hn) : '<span style="color:var(--muted)">-</span>') + '</td>' +
-          '<td><span style="color:var(--accent);font-weight:600">' + esc(r.patientName) + '</span>' + patientNicknameSuffix(r.patientId) + '</td>' +
+          '<td style="white-space:nowrap">' + esc(r.id) + '</td>' +
+          '<td><span style="color:var(--accent);font-weight:600">' + esc(r.patientName) + '</span>' + patientNicknameSuffix(r.patientId) +
+            (r.hn ? '<div style="font-size:11.5px;line-height:16px;color:var(--muted)">' + esc(hnText(r.hn)) + '</div>' : '') + '</td>' +
           '<td>' + (r.doctorName ? esc(r.doctorName) : '<span style="color:var(--muted)">-</span>') + '</td>' +
           '<td style="white-space:nowrap">' + money(r.totalCollected != null ? r.totalCollected : r.amount) + '</td>' +
           '<td>' + statusBadge(r.status) + '</td>' +
@@ -2755,7 +2756,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
       }).join(''));
     return listCardWrap(
       '<table class="table vmid" style="width:100%;border-collapse:collapse">' +
-        '<thead><tr style="text-align:left;font-size:12px;color:var(--muted);background:var(--hover-bg)"><th style="padding:10px 12px">วันที่</th><th>HN</th><th>คนไข้</th><th>แพทย์</th><th>ยอดเงิน</th><th>สถานะ</th><th></th></tr></thead>' +
+        '<thead><tr style="text-align:left;font-size:12px;color:var(--muted);background:var(--hover-bg)"><th style="padding:10px 12px">วันที่</th><th>บันทึกการรักษา</th><th>คนไข้</th><th>แพทย์</th><th>ยอดเงิน</th><th>สถานะ</th><th></th></tr></thead>' +
         '<tbody>' + rows + '</tbody></table>', state.records.reloading) + pagerHtml(L, 'records-page');
   }
 
@@ -5656,18 +5657,18 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
     var pg = localPage(filtered || [], state.deposits.page);
     var th = 'padding:10px 12px;white-space:nowrap';
     var rows = !filtered ? skelRows(8) :
-      (!filtered.length ? '<tr><td colspan="8" class="empty-state">' + (q || f ? 'ไม่พบรายการที่ค้นหา' : 'ยังไม่มียาฝาก') + '</td></tr>' :
+      (!filtered.length ? '<tr><td colspan="7" class="empty-state">' + (q || f ? 'ไม่พบรายการที่ค้นหา' : 'ยังไม่มียาฝาก') + '</td></tr>' :
       pg.items.map(function (x) {
         // Clicking a row opens that lot's movement in the right-hand panel; the record link / edit button keep their own actions.
         return '<tr data-action="view-deposit" data-arg="' + esc(x.id) + '" style="cursor:pointer' + (openLot === x.id ? ';background:var(--hover-bg)' : '') + '">' +
           '<td style="padding:10px 12px;white-space:nowrap">' + esc(x.date) + '</td>' +
-          '<td style="white-space:nowrap">' + (x.hn ? esc(x.hn) : '<span style="color:var(--muted)">-</span>') + '</td>' +
-          '<td>' + esc(x.patientName) + '</td>' +
+          '<td style="white-space:nowrap">' + (x.recordId ? '<a href="javascript:void(0)" data-action="view-record" data-arg="' + esc(x.recordId) + '" style="color:var(--accent);text-decoration:none">' + esc(x.recordId) + '</a>' : '<span style="color:var(--muted)">-</span>') + '</td>' +
+          '<td>' + esc(x.patientName) + patientNicknameSuffix(x.patientId) +
+            (x.hn ? '<div style="font-size:11.5px;line-height:16px;color:var(--muted)">' + esc(hnText(x.hn)) + '</div>' : '') + '</td>' +
           '<td>' + esc(x.name) + '</td>' +
           '<td style="text-align:right;white-space:nowrap;font-weight:600">' + esc(x.qty) + (x.unit ? ' ' + esc(x.unit) : '') +
             (x.qtyDeposited != null && x.qtyDeposited !== x.qty ? '<div style="font-size:11px;color:var(--muted);font-weight:400">จากที่ฝาก ' + esc(x.qtyDeposited) + '</div>' : '') + '</td>' +
           '<td style="white-space:nowrap">' + expiryBadge(x.expiry) + '</td>' +
-          '<td style="white-space:nowrap">' + (x.recordId ? '<a href="javascript:void(0)" data-action="view-record" data-arg="' + esc(x.recordId) + '" style="color:var(--accent);text-decoration:none">' + esc(x.recordId) + '</a>' : '<span style="color:var(--muted)">-</span>') + '</td>' +
           '<td style="text-align:right"><button class="btn" data-action="edit-deposit" data-arg="' + esc(x.id) + '" title="แก้ไขวันหมดอายุ / จำนวน"><span class="ms">edit</span></button></td>' +
         '</tr>';
       }).join(''));
@@ -5685,8 +5686,8 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
       '</div>' +
       listCardWrap('<div style="overflow-x:auto"><table class="table stock-table vmid" style="width:100%;border-collapse:collapse">' +
         '<thead><tr style="text-align:left;font-size:12px;color:var(--muted);background:var(--hover-bg)">' +
-          '<th style="' + th + '">วันที่ฝาก</th><th style="' + th + '">HN</th><th style="' + th + '">ชื่อคนไข้</th><th style="' + th + '">รายการยา</th>' +
-          '<th style="' + th + ';text-align:right">จำนวนคงเหลือ</th><th style="' + th + '">วันหมดอายุ</th><th style="' + th + '">บันทึกการรักษา</th><th></th>' +
+          '<th style="' + th + '">วันที่ฝาก</th><th style="' + th + '">บันทึกการรักษา</th><th style="' + th + '">ชื่อคนไข้</th><th style="' + th + '">รายการยา</th>' +
+          '<th style="' + th + ';text-align:right">จำนวนคงเหลือ</th><th style="' + th + '">วันหมดอายุ</th><th></th>' +
         '</tr></thead><tbody>' + rows + '</tbody></table></div>', false) + localPagerHtml(pg, 'deposits') +
       '<div style="font-size:11.5px;color:var(--muted);margin-top:8px">ยาฝากเกิดจากจำนวนที่เบิกแต่ไม่ได้ใช้ในบันทึกการรักษา · การใช้ยาฝากจะตัดจากรายการที่หมดอายุก่อน (ไม่ตัดรายการที่หมดอายุแล้ว)</div>';
   }
@@ -6187,8 +6188,10 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
         (rp.loading ? skelBlock(7) : 'เลือกช่วงวันที่ หรือค้นหาคนไข้ แล้วกด "ดูรายงาน"') + '</div></div>';
     }
     var pg = localPage(D.rows, rp.page), spans = depSpans(pg.items);
-    var cell = function (html, span, merged) {
-      return '<td' + (span > 1 ? ' rowspan="' + span + '"' : '') + ' style="padding:10px 12px;vertical-align:top' + (merged ? ';border-right:1px solid var(--border)' : '') + '">' + html + '</td>';
+    // zone: 'dep' (ฝาก, blue) or 'use' (ใช้, green) — each side of the report has its own tint
+    var cell = function (html, span, merged, zone) {
+      var bg = zone === 'dep' ? ';background:var(--accent-soft)' : zone === 'use' ? ';background:var(--green-soft)' : '';
+      return '<td' + (span > 1 ? ' rowspan="' + span + '"' : '') + ' style="padding:10px 12px;vertical-align:top' + (merged ? ';border-right:1px solid var(--border)' : '') + bg + '">' + html + '</td>';
     };
     var name = function (n, hn) { return n ? '<div>' + esc(n) + '</div>' + (hn ? '<div style="font-size:11.5px;color:var(--muted)">' + esc(hnText(hn)) + '</div>' : '') : '<span style="color:var(--muted)">-</span>'; };
     var qty = function (n, unit) { return '<span style="white-space:nowrap">' + esc(n) + (unit ? ' ' + esc(unit) : '') + '</span>'; };
@@ -6196,15 +6199,16 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
       pg.items.map(function (r, i) {
         var s = spans[i];
         return '<tr>' +
-          (s.group ? cell(depRecordCell(r.depositDate, r.depositRecordId), s.group, true) + cell(name(r.ownerName, r.ownerHn), s.group, true) : '') +
-          (s.lot ? cell(esc(r.item), s.lot, true) + cell(qty(r.deposited, r.unit), s.lot, true) : '') +
-          cell(name(r.userName, r.userHn)) + cell(depRecordCell(r.useDate, r.useRecordId)) +
-          cell(r.useRecordId ? '<b>' + qty(r.qtyUsed, r.unit) + '</b>' : '<span style="color:var(--muted)">-</span>') +
+          (s.group ? cell(depRecordCell(r.depositDate, r.depositRecordId), s.group, true, 'dep') + cell(name(r.ownerName, r.ownerHn), s.group, true, 'dep') : '') +
+          (s.lot ? cell(esc(r.item), s.lot, true, 'dep') + cell(qty(r.deposited, r.unit), s.lot, true, 'dep') : '') +
+          cell(depRecordCell(r.useDate, r.useRecordId), 1, false, 'use') + cell(name(r.userName, r.userHn), 1, false, 'use') +
+          cell(r.useRecordId ? '<b>' + qty(r.qtyUsed, r.unit) + '</b>' : '<span style="color:var(--muted)">-</span>', 1, true, 'use') +
           (s.lot ? cell(depStatusHtml(r), s.lot) : '') + '</tr>';
       }).join('');
-    var head = ['วันที่ · เลขที่บันทึก (ฝาก)', 'ชื่อคนไข้ที่ฝาก', 'รายการยา', 'จำนวนที่ฝาก', 'ชื่อคนไข้ที่ใช้', 'วันที่ · เลขที่บันทึก (ใช้)', 'จำนวนที่ใช้', 'สถานะ'];
+    var head = ['วันที่ · เลขที่บันทึก (ฝาก)', 'ชื่อคนไข้ที่ฝาก', 'รายการยา', 'จำนวนที่ฝาก', 'วันที่ · เลขที่บันทึก (ใช้)', 'ชื่อคนไข้ที่ใช้', 'จำนวนที่ใช้', 'สถานะ'];
+    var headZone = function (i) { return i < 4 ? ';background:#DCE3F2;color:var(--accent)' : i < 7 ? ';background:#D2EBDC;color:var(--green-dark)' : ''; };
     return filterBar + listCardWrap('<div style="overflow-x:auto"><table class="table stock-table dep-report" style="width:100%;border-collapse:collapse">' +
-      '<thead><tr style="text-align:left;font-size:12px;color:var(--muted);background:var(--hover-bg)">' + head.map(function (h) { return '<th style="' + RP_TH + '">' + h + '</th>'; }).join('') +
+      '<thead><tr style="text-align:left;font-size:12px;color:var(--muted);background:var(--hover-bg)">' + head.map(function (h, i) { return '<th style="' + RP_TH + headZone(i) + '">' + h + '</th>'; }).join('') +
       '</tr></thead><tbody>' + rows + '</tbody></table></div>', rp.loading) + localPagerHtml(pg, 'depReport') +
       '<div style="font-size:11.5px;color:var(--muted);margin-top:8px">หนึ่งแถวต่อการใช้หนึ่งครั้ง · ช่วงวันที่ดูทั้งวันที่ฝากและวันที่ใช้ · สถานะคือยอดคงเหลือตอนนี้ของยาที่ฝากครั้งนั้น</div>';
   }
@@ -6377,13 +6381,14 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
       ];
     } else if (kind === 'deposit') {
       var two = function (top, sub) { return esc(top || '-') + (sub ? '<div style="font-size:9px;color:' + muted + '">' + esc(sub) + '</div>' : ''); };
-      var dc = function (html, merge) { return '<td' + (merge ? ' data-merge="' + esc(merge) + '"' : '') + ' style="padding:6px 7px;vertical-align:top;border:1px solid ' + line + '">' + html + '</td>'; };
-      table = '<thead><tr>' + th('วันที่ · เลขที่ (ฝาก)', false, '12%') + th('คนไข้ที่ฝาก', false, '16%') + th('รายการยา') + th('จำนวนที่ฝาก', false, '10%') + th('คนไข้ที่ใช้', false, '16%') + th('วันที่ · เลขที่ (ใช้)', false, '12%') + th('จำนวนที่ใช้', false, '10%') + th('สถานะ', false, '12%') + '</tr></thead><tbody>' +
+      var depBg = '#E9EDF7', useBg = '#E7F5EC', useHead = '#2E7D5B'; // ฝาก side blue (navy heads), ใช้ side green
+      var dc = function (html, merge, bg) { return '<td' + (merge ? ' data-merge="' + esc(merge) + '"' : '') + ' style="padding:6px 7px;vertical-align:top;border:1px solid ' + line + (bg ? ';background:' + bg : '') + '">' + html + '</td>'; };
+      table = '<thead><tr>' + th('วันที่ · เลขที่ (ฝาก)', false, '12%') + th('คนไข้ที่ฝาก', false, '16%') + th('รายการยา') + th('จำนวนที่ฝาก', false, '10%') + th('วันที่ · เลขที่ (ใช้)', false, '12%', useHead) + th('คนไข้ที่ใช้', false, '16%', useHead) + th('จำนวนที่ใช้', false, '10%', useHead) + th('สถานะ', false, '12%', '#5B6478') + '</tr></thead><tbody>' +
         D.rows.map(function (r) {
           var unit = r.unit ? ' ' + r.unit : '', g = depGroupKey(r), l = r.depositId;
-          return '<tr>' + dc(two(r.depositDate, r.depositRecordId), 'd|' + g) + dc(two(r.ownerName, hnText(r.ownerHn)), 'p|' + g) +
-            dc(esc(r.item), 'i|' + l) + dc(esc(r.deposited + unit), 'q|' + l) +
-            dc(two(r.userName, hnText(r.userHn))) + dc(two(r.useDate, r.useRecordId)) + dc(r.useRecordId ? '<b>' + esc(r.qtyUsed + unit) + '</b>' : '-') +
+          return '<tr>' + dc(two(r.depositDate, r.depositRecordId), 'd|' + g, depBg) + dc(two(r.ownerName, hnText(r.ownerHn)), 'p|' + g, depBg) +
+            dc(esc(r.item), 'i|' + l, depBg) + dc(esc(r.deposited + unit), 'q|' + l, depBg) +
+            dc(two(r.useDate, r.useRecordId), '', useBg) + dc(two(r.userName, hnText(r.userHn)), '', useBg) + dc(r.useRecordId ? '<b>' + esc(r.qtyUsed + unit) + '</b>' : '-', '', useBg) +
             dc('<span style="white-space:nowrap">' + esc(r.remaining > 0 ? 'คงเหลือ ' + r.remaining + unit : 'หมดแล้ว') + '</span>' + (r.remaining > 0 && r.expired ? '<div style="font-size:9px;color:#C0392B">หมดอายุ</div>' : ''), 's|' + l) + '</tr>';
         }).join('') + '</tbody>';
     } else {
@@ -8196,9 +8201,10 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
       // ชำระเงิน in the record form behaves as in the payment modal.
       if (/^payments\.\d+\.amount$/.test(bindPath)) { updatePayRemainder(); return; }
       if (/^payments\.\d+\.method$/.test(bindPath) || bindPath === 'status') { render(); return; }
-      var wdQtyPath = bindPath.match(/^_wd\.(\w+)\.qty$/);
+      // line ids of a ใบ not saved yet are 'pending:<n>' — not \w only
+      var wdQtyPath = bindPath.match(/^_wd\.([^.]+)\.qty$/);
       if (wdQtyPath) { delete state.draft._wd[wdQtyPath[1]].held; refreshWdLines(); return; }
-      var wdUnitPath = bindPath.match(/^_wd\.(\w+)\.unit$/);
+      var wdUnitPath = bindPath.match(/^_wd\.([^.]+)\.unit$/);
       if (wdUnitPath) { onWdUnitChange(wdUnitPath[1]); render(); return; }
       if (/^_picked\.\d+$/.test(bindPath)) { onWdDocPicked(); render(); updateRecordPreview(); return; }
       if (bindPath === 'salesId') { onRecordSalesChange(); render(); updateRecordPreview(); return; }
