@@ -963,7 +963,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
     withdraw: { list: null, page: 1, q: '', status: 'open', salesId: '', reloading: false, photoUrls: {}, photoProgress: null },
     // รายงาน: `tab` 'daily' | 'sales'; `data` stays null until "ดูรายงาน" is pressed
     // (and is cleared when the tab changes); `preview` is the open PDF preview.
-    report: { tab: 'daily', salesView: 'doc', salesId: '', from: todayStr().slice(0, 8) + '01', to: todayStr(), data: null, dataTab: null, loading: false, page: 1, preview: null },
+    report: { tab: 'daily', salesView: 'sales', salesId: '', from: todayStr().slice(0, 8) + '01', to: todayStr(), data: null, dataTab: null, loading: false, page: 1, preview: null },
     settings: { tab: 'doctors', staff: null, loginImageProgress: null, logoProgress: null }
   };
 
@@ -5858,7 +5858,7 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
    *             "ยังไม่ได้ใช้" block, and use by records since moved to a backup in "บันทึกเก่า".
    */
   var SALES_VIEWS = [{ id: 'doc', label: 'รายเลขที่ใบจัดยา' }, { id: 'sales', label: 'รายเซลล์' }, { id: 'patient', label: 'รายคนไข้' }];
-  function salesView() { var v = state.report.salesView; return v === 'patient' || v === 'sales' ? v : 'doc'; }
+  function salesView() { var v = state.report.salesView; return v === 'patient' || v === 'doc' ? v : 'sales'; }
   function salesViewLabel(v) { return (SALES_VIEWS.filter(function (o) { return o.id === v; })[0] || SALES_VIEWS[0]).label; }
   var SALES_MONEY_KEYS = ['saleAmount', 'rateAmount', 'customerAmount', 'refundAmount', 'costAmount'];
   function round2c(n) { return Math.round((Number(n) || 0) * 100) / 100; }
@@ -5978,8 +5978,8 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
     if (view === 'sales') {
       return [
         { head: 'ชื่อเซลล์', w: '8%', first: true, cell: function (r, b) { return '<b>' + esc(b.label) + '</b>'; } },
-        { head: 'วันที่', w: '8.5%', cell: function (r) { return '<span style="white-space:nowrap">' + esc(r.date) + '</span>'; } },
-        docCol(false), itemCol, qtyCol, whoCol, usedCol
+        { head: 'วันที่', w: '8.5%', merge: function (r) { return r.date; }, cell: function (r) { return '<span style="white-space:nowrap">' + esc(r.date) + '</span>'; } },
+        Object.assign(docCol(false), { merge: function (r) { return r.docNo ? r.date + '|' + r.docNo : null; } }), itemCol, qtyCol, whoCol, usedCol
       ];
     }
     if (view === 'patient') {
@@ -5998,6 +5998,23 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
       { head: 'วันที่', w: '8.5%', first: true, cell: function (r, b) { return '<span style="white-space:nowrap">' + esc(b.date) + '</span>'; } },
       itemCol, qtyCol, whoCol, usedCol
     ];
+  }
+  /**
+   * How many rows each cell of column c covers in a block: 0 where the cell above already covers it. first: one cell for the block;
+   * merge(r): rows next to each other with the same key share a cell (null: never shared).
+   */
+  function salesSpans(c, rows) {
+    var key = function (r) { return c.first ? '' : c.merge ? c.merge(r) : null; };
+    var out = rows.map(function () { return 1; });
+    for (var i = 0; i < rows.length; i++) {
+      var k = key(rows[i]);
+      if (k == null) continue;
+      var j = i + 1;
+      while (j < rows.length && key(rows[j]) === k) { out[j] = 0; j++; }
+      out[i] = j - i;
+      i = j - 1;
+    }
+    return out;
   }
   /**
    * A per-unit price cell of the รายงานรายเซลล์ (เรทส่งคลีนิค or เก็บลูกค้า), as set / typed: an item with a pack shows the pack price
@@ -6046,12 +6063,14 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
     var rows = !D.rows.length ? '<tr><td colspan="' + nCols + '" class="empty-state">ไม่พบรายการในช่วงที่เลือก</td></tr>' :
       pg.items.map(function (b) {
         var click = ' data-action="report-block" data-arg="' + esc(b.key) + '"';
+        var spans = lead.map(function (c) { return salesSpans(c, b.rows); });
         var html = b.rows.map(function (r, i) {
           return '<tr' + click + ' style="cursor:pointer;' + (i === 0 ? 'border-top:2px solid var(--border)' : 'border-top:1px dotted var(--border-lighter)') + '">' +
             lead.map(function (c, k) {
-              if (c.first && i > 0) return '';
+              var n = spans[k][i];
+              if (!n) return '';
               var st = c.right ? 'text-align:right;white-space:nowrap;' : (c.wrap ? 'white-space:normal;min-width:' + c.wrap + 'px;' : '');
-              return '<td' + (c.first ? ' rowspan="' + b.rows.length + '"' : '') + (st ? ' style="' + st + '"' : '') + '>' + c.cell(r, b, false) + '</td>';
+              return '<td' + (n > 1 ? ' rowspan="' + n + '"' : '') + (st ? ' style="' + st + '"' : '') + '>' + c.cell(r, b, false) + '</td>';
             }).join('') +
             moneyCell(money(r.rateAmount), salesRateUnitHtml(r, unitFmt), 'var(--green-dark)') +
             (r.charged ? moneyCell(money(r.customerAmount), salesCustomerUnitHtml(r, unitFmt)) : '<td style="text-align:right">' + dash + '</td>') +
@@ -6340,9 +6359,10 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
         th('เก็บลูกค้า<br><span style="font-weight:400">รวม / ต่อหน่วย</span>', true, '9%', '', true) +
         th('ส่วนต่าง<br>คืนเซลล์<br><span style="font-weight:400">รวม / ต่อหน่วย</span>', true, '9%', '#C0392B', true) + th('หมายเหตุ', false, '8%') + '</tr></thead><tbody>' +
         blocks.map(function (b) {
+          var spans = lead.map(function (c) { return salesSpans(c, b.rows); }); // a PDF can break between rows: repeated cells stay blank instead
           return b.rows.map(function (r, i) {
             return '<tr style="border-top:1px solid ' + line + '">' +
-              lead.map(function (c) { var v = c.first && i > 0 ? '' : c.cell(r, b, true); return c.right ? tdr(v) : td(v); }).join('') +
+              lead.map(function (c, k) { var v = spans[k][i] ? c.cell(r, b, true) : ''; return c.right ? tdr(v) : td(v); }).join('') +
               tdr(pdfMoney(baht(r.rateAmount), salesRateUnitHtml(r, baht)), '#2E7D5B', true, greenBg) +
               tdr(r.charged ? pdfMoney(baht(r.customerAmount), salesCustomerUnitHtml(r, baht)) : '-', r.charged ? ink : '', true) +
               tdr(r.charged ? pdfMoney(baht(r.refundAmount), salesRefundUnitHtml(r, baht)) : '-', r.charged ? '#C0392B' : '', true, redBg) + td(esc(r.remark || '')) + '</tr>';
