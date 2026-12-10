@@ -223,17 +223,13 @@ var CONFIG = {
     // DoctorShare/DoctorShareNote keep the first doctor / the names joined /
     // the totals for older readers (see applyDoctorShares_). Records from
     // before it have one doctor, read from those columns (recordDoctorShares_).
-    // WithdrawJSON: the จัดยา-เบิกยา lines this record took in, each
-    // {withdrawId, itemId, name, qtyDispensed, qtyUsed, qtyDeposit, expiry} —
-    // not charged here (the sales person sells them); only their ยาฝาก part
-    // matters to the record.
-    // VisitStatus: 'dispensed' จัดยาแล้ว → 'waiting_doctor' รอพบแพทย์ →
-    // 'with_doctor' พบแพทย์ → 'waiting_payment' รอชำระเงิน → 'completed' เสร็จสิ้น (= paid); older
-    // ''/'scheduled' read as 'dispensed', a stored 'completed' that isn't paid
-    // reads as 'waiting_payment' (see visitStatusOf_). QueueDate/QueueDoctor:
-    // the day's queue number, taken when the customer arrives (รอพบแพทย์) and
-    // kept through the later steps; QueuePay is no longer used. VisitDoctorID/
-    // VisitDoctorName: the doctor chosen when it moved to พบแพทย์.
+    // WithdrawJSON: what this record took from ใบจัดยา lines, each
+    // {withdrawId, itemId, name, qtyDispensed (จำนวนที่เบิก), qtyUsed, qtyDeposit,
+    // expiry} — part of a line is fine, the rest stays on the ใบ. Not charged here
+    // (the sales person sells them); only their ยาฝาก part matters to the record.
+    // VisitStatus mirrors Status ('completed' when paid, else 'waiting_payment').
+    // QueueDate/QueueDoctor/QueuePay/VisitDoctorID/VisitDoctorName are no longer
+    // used (there is no queue board); the columns stay for older rows.
     // ClinicShare is now everything collected (incl. ยาเบิกเพิ่ม and
     // รายการอื่นๆ) minus the sales and doctor shares — there is no separate
     // supplier share any more (SupplierPayAmount is still written, unused).
@@ -253,14 +249,16 @@ var CONFIG = {
     // with. Rows from before lots existed are one balance per patient + item
     // with blank RecordID/ExpiryDate/QtyDeposited.
     MedDeposits: ['DepositID', 'Date', 'PatientID', 'PatientName', 'ItemName', 'QtyRemaining', 'CreatedBy', 'ItemID', 'UpdatedAt', 'ExpiryDate', 'RecordID', 'QtyDeposited'],
-    // MedWithdrawals — เมนู "จัดยา-เบิกยา": one row per medicine line. UnitCost
-    // is the item's ราคาทุน snapshotted at save time (Amount = Qty * UnitCost);
-    // both are admin-only on the way out. Qty is taken out of Stock.
-    // BatchID groups the lines saved together in one save. UnitPrice/
-    // UnitPrice/SaleAmount are no longer used (the customer pays the sales
-    // person for the ยา directly, so no selling price is kept; the columns stay
-    // for older rows); RecordID = the บันทึกการรักษา the line belongs to.
-    MedWithdrawals: ['WithdrawID', 'Date', 'PatientID', 'PatientName', 'Phone', 'SalesID', 'SalesName', 'ItemID', 'ItemName', 'Qty', 'UnitCost', 'Amount', 'Note', 'CreatedBy', 'CreatedAt', 'BatchID', 'UnitPrice', 'SaleAmount', 'RecordID', 'PhotoFileIds'],
+    // MedWithdrawals — เมนู "ใบจัดยา": one row per medicine line; the lines of one
+    // ใบ share BatchID and DocNo (เลขที่ใบจัดยา as typed). No patient (older rows
+    // have one). Qty is taken out of Stock when the ใบ is saved; ReturnedQty is
+    // what คืนยา put back. บันทึกการรักษา take from a line through their
+    // WithdrawJSON, so what is left = Qty - ReturnedQty - ArchivedUsedQty - the
+    // records' sum (see wdRemaining_). ArchivedUsedQty: taken by records since
+    // moved to a backup. UnitCost is the ราคาทุน snapshot (Amount = Qty *
+    // UnitCost; admin-only on the way out). UnitPrice/SaleAmount/RecordID are no
+    // longer used.
+    MedWithdrawals: ['WithdrawID', 'Date', 'PatientID', 'PatientName', 'Phone', 'SalesID', 'SalesName', 'ItemID', 'ItemName', 'Qty', 'UnitCost', 'Amount', 'Note', 'CreatedBy', 'CreatedAt', 'BatchID', 'UnitPrice', 'SaleAmount', 'RecordID', 'PhotoFileIds', 'DocNo', 'ReturnedQty', 'ArchivedUsedQty'],
     // Procedures — รายการหัตถการ (จัดการสินค้า/บริการ). Category is a
     // Categories row of Type 'treatment'.
     Procedures: ['ProcID', 'Name', 'Category', 'Price', 'Status', 'CreatedAt', 'UpdatedAt'],
@@ -337,7 +335,7 @@ var CONFIG = {
   TEXT_COLUMNS: {
     Patients: ['Phone', 'HN'],
     Records: ['Phone', 'ReceiptNo'],
-    MedWithdrawals: ['Phone'],
+    MedWithdrawals: ['Phone', 'DocNo'],
     Staff: ['Username']
   },
   // Numeric columns whose cell format is reset to automatic on every write
@@ -348,11 +346,13 @@ var CONFIG = {
     DailySummary: ['Amount', 'Count'],
     StockLog: ['QtyIn', 'QtyRemaining', 'QtyOut'],
     MedDeposits: ['QtyRemaining', 'QtyDeposited'],
-    MedWithdrawals: ['Qty', 'UnitCost', 'Amount', 'UnitPrice', 'SaleAmount'],
+    MedWithdrawals: ['Qty', 'UnitCost', 'Amount', 'UnitPrice', 'SaleAmount', 'ReturnedQty', 'ArchivedUsedQty'],
     Procedures: ['Price']
   },
   PROPS: {
     SPREADSHEET_ID: 'SPREADSHEET_ID',
+    // set once the empty records the old จัดยา opened have been removed (see ensureDispenseFlowMigrated_)
+    DISPENSE_FLOW_MIGRATED: 'DISPENSE_FLOW_MIGRATED',
     PHOTOS_FOLDER_ID: 'PHOTOS_FOLDER_ID',
     RECEIPTS_FOLDER_ID: 'RECEIPTS_FOLDER_ID',
     // Round 17 item 2: OPD photos now live in their own Year/Month/Day tree
@@ -388,21 +388,18 @@ var CONFIG = {
     STOCK_LITE_KEY: 'STOCK_LITE_V5', // V5: entries also carry `qty` (พร้อมใช้, for the pickers); never cost; stored in chunks
     LITE_CHUNK_BYTES: 80000, // each CacheService value is capped at 100KB
     LITE_TTL: 21600,
-    // Round 19 item 4: the dashboard's per-day totals (getDashboardDays). Keyed
-    // by a version tag (DASH_VERSION_KEY, bumped by any write that could
-    // change dashboard numbers — see bumpDashboardCacheVersion_) rather than
-    // invalidated by key removal: a bump makes the old entry unreachable (it
-    // expires by its TTL).
-    DASH_KEY_PREFIX: 'DASH_DAYS_',
-    DASH_VERSION_KEY: 'DASH_VERSION_V1',
-    DASH_TTL: 1800, // 30 min — safe because correctness comes from the version bump, not the TTL
-    // The stamp of each cached list the browser keeps (master / patients / stock, see dataVersion_).
+    // The stamp of each of the lists above and of master data (see dataVersion_).
     DATA_VERSION_PREFIX: 'DATAVER_',
     // A save's answer per browser clientKey, so a resent save is not saved twice (see seenSave_).
     WITHDRAW_KEY_PREFIX: 'WDKEY_',
     RECORD_KEY_PREFIX: 'RECKEY_',
     PAY_KEY_PREFIX: 'PAYKEY_',
-    SAVE_KEY_TTL: 21600
+    SAVE_KEY_TTL: 21600,
+    // getDashboardDays' per-day totals (chunked). Keyed by a version tag (DASH_VERSION_KEY, bumped by any write that could
+    // change dashboard numbers — see bumpDashboardCacheVersion_), so a save makes the cached copy unreachable at once.
+    DASH_KEY_PREFIX: 'DASH_V2_',
+    DASH_VERSION_KEY: 'DASH_VERSION_V1',
+    DASH_TTL: 1800 // 30 min — safe because correctness comes from the version bump, not the TTL
   },
   PAGE_SIZE_DEFAULT: 15
 };
@@ -418,7 +415,6 @@ function doGet(e) {
   if (page === 'stock') {
     return renderStockPage_(e.parameter.t, e.parameter.q);
   }
-  // The login image is not in the page (most loads are by someone already logged in): the login screen asks getLoginImage.
   var tpl = HtmlService.createTemplateFromFile('index');
   return tpl.evaluate()
     .setTitle('VALIN CLINIC | ระบบบริหารคลินิก')
@@ -556,11 +552,26 @@ function getRows_(sheet) {
 }
 
 /**
+ * One row by the id in column A (RID, PatientID, ...) without reading the sheet: a text finder on the column, then that
+ * row's cells — two calls however long the sheet is. Same shape as a getRows_ entry (with _row); null if there is none.
+ */
+function getRowById_(sheet, headers, id) {
+  var hit = sheet.getRange('A:A').createTextFinder(String(id)).matchEntireCell(true).matchCase(true).findNext();
+  if (!hit || hit.getRow() < 2) return null;
+  var r = hit.getRow(), vals = sheet.getRange(r, 1, 1, headers.length).getValues()[0], o = {};
+  for (var c = 0; c < headers.length; c++) o[headers[c]] = vals[c];
+  o._row = r;
+  return o;
+}
+
+/**
  * getRows_ with only the named columns (+ the first, which says a row holds data) — for a wide sheet read for a few fields:
- * Records has 63 columns, most of them JSON, and getQueueAlerts / listMedWithdrawals need 4 or 5. Positions come from the
- * header row; columns close together are read as one block. Rows with an empty first column are skipped like getRows_.
+ * Records has 63 columns, most of them JSON, and the ใบจัดยา lists need 7. Positions come from the header row; columns close
+ * together are read as one block. Rows with an empty first column are skipped like getRows_. Inside a write scope a sheet
+ * already read whole is used as it is (no second read).
  */
 function getColumnRows_(sheet, names) {
+  if (_rowsCache_ && _rowsCache_[sheet.getName()]) return getRows_(sheet);
   var last = sheet.getLastRow();
   if (last < 2) return [];
   var headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
@@ -582,19 +593,9 @@ function getColumnRows_(sheet, names) {
   }
   return rows;
 }
-
-/**
- * One row by the id in column A (RID, PatientID, ...) without reading the sheet: a text finder on the column, then that
- * row's cells — two calls however long the sheet is. Same shape as a getRows_ entry (with _row); null if there is none.
- */
-function getRowById_(sheet, headers, id) {
-  var hit = sheet.getRange('A:A').createTextFinder(String(id)).matchEntireCell(true).matchCase(true).findNext();
-  if (!hit || hit.getRow() < 2) return null;
-  var r = hit.getRow(), vals = sheet.getRange(r, 1, 1, headers.length).getValues()[0], o = {};
-  for (var c = 0; c < headers.length; c++) o[headers[c]] = vals[c];
-  o._row = r;
-  return o;
-}
+/** What withdrawUsage_ / openDocs_ read of a record (RID comes first anyway). */
+var USAGE_COLS_ = ['WithdrawJSON', 'Date', 'CreatedAt', 'PatientID', 'PatientName', 'Status'];
+function usageRecords_() { return getColumnRows_(getSheet_(CONFIG.SHEETS.RECORDS), USAGE_COLS_); }
 
 function findRowIndexById_(sheet, idCol, id) {
   var rows = getRows_(sheet);
@@ -1048,10 +1049,12 @@ function resetStaffPassword(token, staffId, row) {
  * and (admin only) the staff list. Cached in CacheService for CONFIG.CACHE.MASTER_DATA_TTL
  * seconds; invalidated by invalidateMasterCache_() whenever underlying sheets change.
  */
-function getMasterData(token, have) {
+function getMasterData(token) {
   var session = requireAuth_(token, 'staff');
-  return masterPart_(session, have);
+  try { ensureDispenseFlowMigrated_(); } catch (e) { console.error('ensureDispenseFlowMigrated_: ' + e); } // never blocks the app; tried again next load
+  return masterPart_(session, null);
 }
+
 /** `have` = the stamp of the copy the browser holds: unchanged → {same: true} and nothing is read or sent. */
 function masterPart_(session, have) {
   var v = dataVersion_(CONFIG.CACHE.MASTER_DATA_KEY); // before reading: a change while reading leaves the browser an old stamp, so it asks again
@@ -1073,8 +1076,8 @@ function masterPart_(session, have) {
 /**
  * The stamp of one cached list (master / patients / stock): it changes whenever that list's cache is dropped
  * (bumpDataVersion_ in the invalidate*_ helpers). The browser keeps the list with its stamp, sends the stamp back and gets
- * the list again only when it differs. It starts with the list's cache key, so a new payload shape (a new _V key) also
- * reads as changed. A stamp lost from CacheService just becomes a new one — one extra download, never stale data.
+ * the list again only when it differs. A stamp lost from CacheService just becomes a new one — one extra download, never
+ * stale data.
  */
 function dataVersion_(cacheKey) {
   var k = CONFIG.CACHE.DATA_VERSION_PREFIX + cacheKey;
@@ -1084,20 +1087,25 @@ function dataVersion_(cacheKey) {
     return v;
   } catch (e) { return cacheKey + ':' + Utilities.getUuid().slice(0, 8); } // no cache: always "changed"
 }
+
 function bumpDataVersion_(cacheKey) {
   try { CacheService.getScriptCache().remove(CONFIG.CACHE.DATA_VERSION_PREFIX + cacheKey); } catch (e) { /* ignore */ }
 }
 
 /**
- * Start-up in one request (was getCurrentUser + getMasterData + listAllPatientsLite + listAllStockLite): the session's user
- * and the three lists, each {data, v} or {same: true, v} when `have` (the stamps the browser holds: {master, patients,
- * stock}) still match. An expired session answers ok:false like any call.
+ * Start-up in one request: the session's user, the three lists, each {data, v} or {same: true, v} when `have` (the stamps
+ * the browser holds: {master, patients, stock}) still match, and how many ใบสั่งซื้อ wait to be checked (the sidebar badge).
+ * An expired session answers ok:false like any call.
  */
 function getBootData(token, have) {
+  // auth: true only when the session itself is refused — the browser logs out on that alone; any other error reloads
+  var session;
+  try { session = requireAuth_(token, 'staff'); } catch (e) { return { ok: false, auth: true, message: String(e.message || e).replace(/^AUTH: /, '') }; }
   return safeCall_(function () {
-    var session = requireAuth_(token, 'staff');
+    try { ensureDispenseFlowMigrated_(); } catch (e) { console.error('ensureDispenseFlowMigrated_: ' + e); }
     have = have || {};
-    return { ok: true, user: session, master: masterPart_(session, have.master), patients: patientsLitePart_(have.patients), stock: stockLitePart_(have.stock) };
+    var pending = getRows_(getSheet_(CONFIG.SHEETS.ORDERS)).filter(function (o) { return orderStatusOf_(o) === 'pending'; }).length;
+    return { ok: true, user: session, master: masterPart_(session, have.master), patients: patientsLitePart_(have.patients), stock: stockLitePart_(have.stock), pcheckPending: pending };
   });
 }
 
@@ -1155,12 +1163,13 @@ function invalidateMasterCache_() {
  * The lists are stored in several CacheService values (each capped at 100KB),
  * see cachePutChunked_, so they stay cached however many rows there are.
  */
-function listAllPatientsLite(token, have) {
+function listAllPatientsLite(token) {
   return safeCall_(function () {
     requireAuth_(token, 'staff');
-    return patientsLitePart_(have);
+    return patientsLitePart_(null);
   });
 }
+
 function patientsLitePart_(have) {
   var v = dataVersion_(CONFIG.CACHE.PATIENTS_LITE_KEY);
   if (have && have === v) return { ok: true, same: true, v: v };
@@ -1232,12 +1241,13 @@ function cacheRemoveChunked_(key) {
 }
 
 /** Stock list counterpart (the pickers' dropdown/suggest data). */
-function listAllStockLite(token, have) {
+function listAllStockLite(token) {
   return safeCall_(function () {
     requireAuth_(token, 'staff');
-    return stockLitePart_(have);
+    return stockLitePart_(null);
   });
 }
+
 function stockLitePart_(have) {
   var v = dataVersion_(CONFIG.CACHE.STOCK_LITE_KEY);
   if (have && have === v) return { ok: true, same: true, v: v };
@@ -1304,7 +1314,7 @@ function safeCall_(fn) {
 /*
  * clientKey: the browser's id for one save. Sent again (a retry after a lost answer), it gets the first answer back instead
  * of saving twice. Call seenSave_ with the script lock held (so a resend waits for the first one to finish) and keepSave_
- * with the answer of a save that went through; a refused or failed save is not remembered.
+ * with the answer of a save that went through; a refused or failed save, or a question back, is not remembered.
  */
 function seenSave_(prefix, clientKey) {
   if (!clientKey) return null;
@@ -1314,6 +1324,39 @@ function seenSave_(prefix, clientKey) {
 function keepSave_(prefix, clientKey, result) {
   if (clientKey) { try { CacheService.getScriptCache().put(prefix + String(clientKey).slice(0, 64), JSON.stringify(result), CONFIG.CACHE.SAVE_KEY_TTL); } catch (e) { /* no dedupe this time */ } }
   return result;
+}
+
+/*
+ * want: what the browser would otherwise ask for right after a save ({stock, patients, view: {name, args | year, month}}).
+ * It comes back as result.fresh, read after the lock is released. A part that cannot be read is left out (the browser
+ * then loads it itself); it never turns a save that went through into a failure.
+ */
+function withFresh_(token, result, want) {
+  if (want && result && result.ok && result.data && !result.data.duplicate) result.fresh = freshData_(token, want);
+  return result;
+}
+function freshData_(token, want) {
+  var out = {};
+  function part(name, read) {
+    try { var got = read(); if (got) out[name] = got; } catch (e) { console.error('freshData_ ' + name + ': ' + e); }
+  }
+  function data(r) { return r && r.ok ? (r.v ? { data: r.data, v: r.v } : { data: r.data }) : null; }
+  var views = {
+    withdraw: function (v) { return listMedWithdrawals(token, v.args); },
+    records: function (v) { return listRecords(token, v.args); },
+    calendar: function (v) { return listRecordsForCalendar(token, v.year, v.month); },
+    deposits: function () { return listDeposits(token); }
+  };
+  beginWriteScope_(); // only reads: each sheet once for all the parts
+  try {
+    if (want.stock) part('stock', function () { return data(stockLitePart_(null)); });
+    if (want.patients) part('patients', function () { return data(patientsLitePart_(null)); });
+    var v = want.view;
+    if (v && views.hasOwnProperty(v.name)) part('view', function () { var got = data(views[v.name](v)); return got && { name: v.name, data: got.data }; });
+  } finally {
+    endWriteScope_();
+  }
+  return out;
 }
 
 /** Only keeps keys with non-empty values — used so filter objects only apply the filters actually set. */
@@ -1451,23 +1494,38 @@ function getPatient(token, id) {
   });
 }
 
-/** A patient made on the spot while dispensing (name only, no phone yet): the typed name followed by this tag, until someone edits the history. */
+/** A patient made on the spot from the record form (name only, no phone yet): the typed name followed by this tag, until someone edits the history. */
 var PENDING_NAME_TAG_ = '(รออัพเดท)';
 function patientFullName_(p) { return (String(p.FirstName || '') + ' ' + String(p.LastName || '')).trim(); }
 function isPendingPatientName_(name) { return String(name || '').indexOf(PENDING_NAME_TAG_) > -1; }
-/** Adds the placeholder patient for a typed name (inside the caller's lock); returns its Patients row object. */
-function createPendingPatient_(session, typedName) {
-  var name = String(typedName || '').replace(/\s+/g, ' ').trim();
-  if (!name) throw ValidationError_('กรุณาเลือกคนไข้หรือพิมพ์ชื่อคนไข้');
-  if (name.length > 120) throw ValidationError_('ชื่อคนไข้ยาวเกินไป');
-  var obj = {
-    ID: 'P' + nextSeq_('PATIENT', 5), HN: '', FirstName: isPendingPatientName_(name) ? name : name + ' ' + PENDING_NAME_TAG_, LastName: '', Nickname: '', Phone: '',
-    DOB: '', Gender: '', Email: '', PhotoFileId: '', JoinedDate: todayStr_(), CreatedAt: nowStr_(), UpdatedAt: nowStr_()
+/**
+ * Checks a patient from a form (ข้อมูลคนไข้, or the new-patient box of บันทึกการรักษา) and builds its Patients row.
+ * ชื่อ / นามสกุล / เบอร์โทร (9-10 หลัก) are required; เลข HN, when given, must not belong to another patient in patientRows.
+ * id '' = a new patient (an ID is reserved here; nothing is written). Call inside the script lock.
+ */
+function patientRowFrom_(patient, patientRows, id) {
+  requireFields_(patient, { firstName: 'ชื่อ', lastName: 'นามสกุล', phone: 'เบอร์โทร' });
+  var phone = normalizePhone_(patient.phone);
+  if (phone.length < 9 || phone.length > 10) throw ValidationError_('เบอร์โทรไม่ถูกต้อง (9-10 หลัก)');
+  if (patient.dob) requireDateStr_(patient.dob, 'วันเกิด');
+  var hn = String(patient.hn || '').trim();
+  if (hn) {
+    var taken = patientRows.filter(function (p) { return String(p.HN || '').trim().toLowerCase() === hn.toLowerCase() && p.ID !== id; })[0];
+    if (taken) throw ValidationError_('เลข HN ' + hn + ' ซ้ำกับคนไข้ ' + taken.FirstName + ' ' + taken.LastName);
+  }
+  return {
+    ID: id || ('P' + nextSeq_('PATIENT', 5)), HN: hn,
+    FirstName: String(patient.firstName).trim(), LastName: String(patient.lastName).trim(), Nickname: patient.nickname || '', Phone: phone,
+    DOB: patient.dob || '', Gender: patient.gender || '', Email: patient.email || '',
+    PhotoFileId: patient.photoFileId || '', JoinedDate: patient.joinedDate || todayStr_(),
+    CreatedAt: id ? patient.createdAt || nowStr_() : nowStr_(), UpdatedAt: nowStr_()
   };
+}
+/** Writes a patient made in the record form (inside the caller's lock). */
+function addPatient_(session, obj) {
   appendRow_(getSheet_(CONFIG.SHEETS.PATIENTS), CONFIG.HEADERS.Patients, obj);
-  writeAudit_(session, 'CREATE', 'Patient', obj.ID, obj.FirstName + ' (จากจัดยา-เบิกยา)');
+  writeAudit_(session, 'CREATE', 'Patient', obj.ID, obj.FirstName + ' (จากบันทึกการรักษา)');
   invalidatePatientsLiteCache_();
-  return Object.assign({ _row: 0 }, obj);
 }
 /** Carries a patient's new name/phone onto the rows that copied them (Records, MedWithdrawals, MedDeposits). */
 function renamePatientRefs_(patientId, name, phone) {
@@ -1484,28 +1542,14 @@ function renamePatientRefs_(patientId, name, phone) {
 function savePatient(token, patient) {
   return safeCall_(function () {
     var session = requireAuth_(token, 'staff');
-    requireFields_(patient, { firstName: 'ชื่อ', lastName: 'นามสกุล', phone: 'เบอร์โทร' });
-    var phone = normalizePhone_(patient.phone);
-    if (phone.length < 9 || phone.length > 10) throw ValidationError_('เบอร์โทรไม่ถูกต้อง (9-10 หลัก)');
-    if (patient.dob) requireDateStr_(patient.dob, 'วันเกิด');
+    requireFields_(patient, { firstName: 'ชื่อ', lastName: 'นามสกุล', phone: 'เบอร์โทร' }); // before the lock, as before
 
     var lock = LockService.getScriptLock();
     lock.waitLock(30000);
     try {
       var sheet = getSheet_(CONFIG.SHEETS.PATIENTS);
       var isNew = !patient.id;
-      var hn = String(patient.hn || '').trim();
-      if (hn) {
-        var taken = getRows_(sheet).filter(function (p) { return String(p.HN || '').trim().toLowerCase() === hn.toLowerCase() && p.ID !== patient.id; })[0];
-        if (taken) throw ValidationError_('เลข HN ' + hn + ' ซ้ำกับคนไข้ ' + taken.FirstName + ' ' + taken.LastName);
-      }
-      var obj = {
-        ID: isNew ? ('P' + nextSeq_('PATIENT', 5)) : patient.id, HN: hn,
-        FirstName: patient.firstName, LastName: patient.lastName, Nickname: patient.nickname || '', Phone: phone,
-        DOB: patient.dob || '', Gender: patient.gender || '', Email: patient.email || '',
-        PhotoFileId: patient.photoFileId || '', JoinedDate: patient.joinedDate || todayStr_(),
-        CreatedAt: isNew ? nowStr_() : patient.createdAt || nowStr_(), UpdatedAt: nowStr_()
-      };
+      var obj = patientRowFrom_(patient, getRows_(sheet), patient.id || '');
       if (isNew) {
         appendRow_(sheet, CONFIG.HEADERS.Patients, obj);
       } else {
@@ -1513,7 +1557,7 @@ function savePatient(token, patient) {
         if (rowIndex < 0) throw ValidationError_('ไม่พบข้อมูลคนไข้ที่จะแก้ไข');
         var before = getRows_(sheet).filter(function (p) { return p.ID === patient.id; })[0];
         updateRowByIndex_(sheet, CONFIG.HEADERS.Patients, rowIndex, obj);
-        // A patient made while dispensing (รออัพเดท) has its name on records / withdrawals / deposits already: bring them up to date.
+        // A placeholder patient (รออัพเดท) has its name on records / withdrawals / deposits already: bring them up to date.
         if (before && isPendingPatientName_(patientFullName_(before))) renamePatientRefs_(obj.ID, patientFullName_(obj), obj.Phone);
       }
       writeAudit_(session, isNew ? 'CREATE' : 'UPDATE', 'Patient', obj.ID, obj.FirstName + ' ' + obj.LastName);
@@ -2563,11 +2607,32 @@ function canulaItemsOf_(r) {
   return Number(r.CanulaAmount) > 0 ? [{ name: '', qty: 1, amount: Number(r.CanulaAmount) }] : [];
 }
 
-/** When the record was last written, as text (the sheet may give the cell back as a date). The form sends it back with a
- * save, so a copy that has gone out of date is refused (see saveRecord). */
+/** What a record form was opened from: UpdatedAt as text, whether the sheet gives text or a Date. */
 function recordVersion_(r) {
   var v = r.UpdatedAt;
-  return v && typeof v.getTime === 'function' ? Utilities.formatDate(v, Session.getScriptTimeZone() || 'Asia/Bangkok', 'yyyy-MM-dd HH:mm:ss') : String(v || '');
+  if (!v) return '';
+  return typeof v === 'string' ? v : Utilities.formatDate(v, Session.getScriptTimeZone() || 'Asia/Bangkok', 'yyyy-MM-dd HH:mm:ss');
+}
+
+/** Refuses to write over a change made after the form was opened; a client that sends no version is not checked. */
+function requireSameVersion_(version, row) {
+  if (version && version !== recordVersion_(row)) throw ValidationError_('บันทึกนี้ถูกแก้ไขไปแล้วหลังจากที่เปิดฟอร์ม — กรุณาปิดแล้วเปิดใหม่ แล้วแก้อีกครั้ง');
+}
+
+/** What a record shows that its own row does not hold: the patient's ชื่อเล่น and HN, and the ใบ each ยา came from. */
+function addRecordNames_(records) {
+  var patientById = {};
+  getRows_(getSheet_(CONFIG.SHEETS.PATIENTS)).forEach(function (p) { patientById[p.ID] = p; });
+  records.forEach(function (o) {
+    var p = patientById[o.patientId];
+    o.patientNickname = p ? (p.Nickname || '') : '';
+    o.hn = p ? (p.HN || '') : '';
+  });
+  if (!records.some(function (o) { return o.withdrawItems.length; })) return records;
+  var docNoById = {}; // by its current number
+  getRows_(getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS)).forEach(function (w) { docNoById[w.WithdrawID] = wdDocNo_(w); });
+  records.forEach(function (o) { o.withdrawItems.forEach(function (l) { l.docNo = docNoById[l.withdrawId] || ''; }); });
+  return records;
 }
 
 function mapRecordOut_(r) {
@@ -2586,7 +2651,7 @@ function mapRecordOut_(r) {
   var collected = recordCollected_(r);
   var medicineSplit = splitMedicineLines_(r);
   return {
-    id: r.RID, version: recordVersion_(r), date: dateStr_(r.Date), patientId: r.PatientID, patientName: r.PatientName, phone: r.Phone,
+    id: r.RID, date: dateStr_(r.Date), patientId: r.PatientID, patientName: r.PatientName, phone: r.Phone,
     serviceCategory: r.ServiceCategory, detail: r.Detail, doctorId: r.DoctorID, doctorName: r.DoctorName,
     salesId: r.SalesID, salesName: r.SalesName, paymentMethod: r.PaymentMethod, payments: recordPayments_(r, collected),
     supplies: parseSupplies_(r.SuppliesJSON), useCanula: useCanula,
@@ -2595,7 +2660,7 @@ function mapRecordOut_(r) {
     useSupplies: String(r.UseSupplies) === 'TRUE' || r.UseSupplies === true ||
       (r.UseSupplies === '' && parseSupplies_(r.SuppliesJSON).length > 0),
     canulaAmount: canulaAmount, amount: amount, status: r.Status || 'unpaid',
-    receiptNo: r.ReceiptNo || '', note: r.Note || '', createdBy: r.CreatedBy, row: r._row,
+    receiptNo: r.ReceiptNo || '', note: r.Note || '', createdBy: r.CreatedBy, row: r._row, version: recordVersion_(r),
     // Revenue-split fields (see buildDoctorShares_/recomputeDoctorDayShares_).
     // doctorShareRaw/clinicShareRaw are the plain per-record commission split
     // BEFORE the doctor's daily-minimum-guarantee top-up is applied — the
@@ -2632,9 +2697,6 @@ function mapRecordOut_(r) {
     withdrawItems: parseLineItems_(r.WithdrawJSON),
     estimatedRevenue: grossBase,
     totalCollected: collected,
-    visitStatus: visitStatusOf_(r), // see visitStatusOf_: older ''/'scheduled' read as จัดยาแล้ว
-    queueDate: r.QueueDate ? dateStr_(r.QueueDate) : '', queueDoctor: Number(r.QueueDoctor) || null, queuePay: null,
-    visitDoctorId: r.VisitDoctorID || '', visitDoctorName: r.VisitDoctorName || '',
     // Round 14 item 1.7 — OPD photo attachment (Drive fileId; fetch its
     // viewable data URI via getPhotoUrl, same as patient/login/logo photos).
     opdImageFileId: r.OpdImageFileId || ''
@@ -2645,7 +2707,7 @@ function mapRecordOut_(r) {
    REVENUE SPLIT ENGINE — see the spec's formulas (ยอดชำระจากลูกค้า /
    ส่วนแบ่งเซลล์ / ส่วนแบ่งแพทย์ / ส่วนแบ่งคลินิก) and the confirmed
    clarifications: (1) "สถานะ" (payment: ชำระแล้ว/รอชำระ/ยกเลิก) stays as-is
-   and still gates revenue inclusion; VisitStatus (จัดยาแล้ว/เสร็จสิ้น) is a separate, independent workflow marker. (2)
+   and gates revenue inclusion; a paid record is เสร็จสิ้น. (2)
    OtherAmount/MedicineAmount ("จำนวนเงินอื่นๆ"/"ค่ายาเบิกเพิ่ม") are not in the
    sales/doctor % base; they now go to the clinic (there is no supplier share).
    ------------------------------------------------------------------------
@@ -2705,56 +2767,45 @@ function recordCollected_(r) {
 }
 
 /* ---------------------------------------------------------------------
-   สถานะการรักษา: จัดยาแล้ว → รอพบแพทย์ → พบแพทย์ → รอชำระเงิน → เสร็จสิ้น.
-   Front moves จัดยาแล้ว → รอพบแพทย์ → พบแพทย์ (choosing the doctor) and takes payment;
-   the doctor moves พบแพทย์ → รอชำระเงิน by saving the treatment record. Back
-   while unpaid; เสร็จสิ้น is only ever reached by payment. Arriving (รอพบแพทย์)
-   takes the day's next queue number, which the customer keeps to the end.
+   A record is รอชำระ until it is paid; paid = เสร็จสิ้น (then only an admin changes it).
    --------------------------------------------------------------------- */
-var VISIT_FLOW_ = ['dispensed', 'waiting_doctor', 'with_doctor', 'waiting_payment', 'completed'];
-
-/** The record's step, whatever older rows stored: paid = เสร็จสิ้น; a stored 'completed' that isn't paid is รอชำระเงิน; ''/'scheduled' = จัดยาแล้ว. */
-function visitStatusOf_(r) {
-  if (r.Status === 'paid') return 'completed';
-  var v = String(r.VisitStatus || '');
-  if (v === 'waiting_doctor' || v === 'with_doctor' || v === 'waiting_payment') return v;
-  if (v === 'completed') return r.Status === 'cancelled' ? 'completed' : 'waiting_payment';
-  return 'dispensed';
+function requireAdminIfPaid_(session, r) {
+  if (r.Status === 'paid' && session.level !== 'admin') throw ValidationError_('รายการที่เสร็จสิ้นแล้ว (ชำระแล้ว) แก้ไขได้เฉพาะผู้ดูแลระบบ');
 }
 
-/** The next queue number of `date` for kind 'D' (พบแพทย์) or 'P' (ชำระเงิน); starts at 1 each day. */
-function nextQueueNo_(kind, date) { return Number(nextSeq_('QUEUE_' + kind + '_' + date, 1)); }
-
 /**
- * Moves a Records row object (not yet written) to step `to`, assigning the queue number of `day` on arrival.
- * doctor ({id, name}): who the customer sees, required when going to พบแพทย์ unless the record already has one.
- * shiftDate: a record dispensed on an earlier day takes `day` as its treatment date when the customer arrives.
- * Refused once paid, and เสร็จสิ้น itself is never a target (payment does that).
+ * Sets Status — and, when paid, how — on a Records row object (not yet written) from payload
+ * {status: 'paid'|'unpaid'|'cancelled', paymentMethod, payments?: [{method, amount}] (2+ methods, adding up to the bill)}.
+ * Only a payment marked paid changes the method. Throws before anything is written.
  */
-function applyVisitStatus_(r, to, day, shiftDate, doctor) {
-  var from = visitStatusOf_(r);
-  if (from === to) return;
-  if (VISIT_FLOW_.indexOf(to) < 0) throw ValidationError_('สถานะการรักษาไม่ถูกต้อง');
-  if (r.Status === 'paid') throw ValidationError_('ชำระเงินแล้ว — เปลี่ยนสถานะไม่ได้ (ยกเลิกการชำระเงินก่อน)');
-  if (to === 'completed') throw ValidationError_('สถานะเสร็จสิ้นเกิดจากการชำระเงินเท่านั้น');
-  if (to === 'with_doctor') {
-    if (doctor) { r.VisitDoctorID = doctor.id; r.VisitDoctorName = doctor.name; }
-    else if (!r.VisitDoctorID) throw ValidationError_('กรุณาเลือกแพทย์ที่จะเข้าพบ');
-  } else if (to === 'dispensed' || to === 'waiting_doctor') {
-    r.VisitDoctorID = ''; r.VisitDoctorName = '';
+function applyPayment_(row, payload) {
+  var status = payload.status || 'paid';
+  if (['paid', 'unpaid', 'cancelled'].indexOf(status) === -1) throw ValidationError_('สถานะการชำระเงินไม่ถูกต้อง');
+  var split = (Array.isArray(payload.payments) ? payload.payments : []).filter(function (p) { return p && p.method; });
+  if (status === 'paid' && split.length > 1) {
+    var collected = recordCollected_(row), seen = {};
+    split = split.map(function (p, i) {
+      var m = String(p.method);
+      if (PAY_METHODS_.indexOf(m) === -1) throw ValidationError_('วิธีชำระเงินไม่ถูกต้อง: ' + m);
+      if (seen[m]) throw ValidationError_('เลือกวิธีชำระเงินซ้ำ: ' + m);
+      seen[m] = true;
+      var label = 'ยอดชำระ' + m + ' (บรรทัดที่ ' + (i + 1) + ')', amt = round2_(requireNumber_(p.amount, label));
+      if (!(amt > 0)) throw ValidationError_(label + ' ต้องมากกว่า 0');
+      return { method: m, amount: amt };
+    });
+    var sum = round2_(split.reduce(function (s2, p) { return s2 + p.amount; }, 0));
+    if (Math.round(sum * 100) !== Math.round(collected * 100)) throw ValidationError_('ยอดชำระรวม ' + moneyFmt_(sum) + ' บาท ไม่ตรงกับยอดที่ต้องชำระ ' + moneyFmt_(collected) + ' บาท');
+    row.PaymentJSON = JSON.stringify(split);
+    row.PaymentMethod = payLabel_(split);
+  } else if (status === 'paid') {
+    var method = String(payload.paymentMethod || (split[0] || {}).method || '');
+    if (!method) throw ValidationError_('กรุณาเลือกวิธีชำระเงิน');
+    if (PAY_METHODS_.indexOf(method) === -1) throw ValidationError_('วิธีชำระเงินไม่ถูกต้อง');
+    row.PaymentJSON = '';
+    row.PaymentMethod = method;
   }
-  if (to === 'dispensed') {
-    r.QueueDate = ''; r.QueueDoctor = ''; r.QueuePay = '';
-  } else {
-    // First arrival: the customer takes today as their queue day (and treatment date, when asked) and a doctor-queue number.
-    if (!r.QueueDate) {
-      if (shiftDate && dateStr_(r.Date) !== day) r.Date = day;
-      r.QueueDate = day;
-    }
-    if (!r.QueueDoctor) r.QueueDoctor = nextQueueNo_('D', dateStr_(r.QueueDate));
-    r.QueuePay = '';
-  }
-  r.VisitStatus = to;
+  row.Status = status;
+  row.VisitStatus = status === 'paid' ? 'completed' : 'waiting_payment';
 }
 
 /** ส่วนแบ่งคลีนิค = everything collected − ส่วนแบ่งเซลล์ − ส่วนแบ่งแพทย์ (final, after the daily minimum). Read this rather than the ClinicShare column, which older rows wrote without ยา/รายการอื่นๆ. */
@@ -2893,8 +2944,6 @@ function listRecords(token, opts) {
     }
     if (filters.doctorId) rows = rows.filter(function (r) { return recordDoctorShares_(r).some(function (d) { return d.doctorId === filters.doctorId; }); });
     if (filters.status) rows = rows.filter(function (r) { return r.Status === filters.status; });
-    if (filters.visitStatus) rows = rows.filter(function (r) { return visitStatusOf_(r) === filters.visitStatus; });
-    if (filters.excludeVisitStatus) rows = rows.filter(function (r) { return visitStatusOf_(r) !== filters.excludeVisitStatus; });
     if (filters.dateFrom) rows = rows.filter(function (r) { return dateStr_(r.Date) >= filters.dateFrom; });
     if (filters.dateTo) rows = rows.filter(function (r) { return dateStr_(r.Date) <= filters.dateTo; });
     // Sort by date descending (latest first) — compare normalized 'yyyy-MM-dd'
@@ -2905,7 +2954,7 @@ function listRecords(token, opts) {
       return dateStr_(b.Date).localeCompare(dateStr_(a.Date)) || String(b.CreatedAt).localeCompare(String(a.CreatedAt));
     });
     var page = paginate_(rows, opts.page, opts.pageSize);
-    page.items = page.items.map(function (r) { var o = mapRecordOut_(r); o.hn = hnById[r.PatientID] || ''; return o; });
+    page.items = addRecordNames_(page.items.map(mapRecordOut_)); // whole records: the edit and pay forms open from them
     return { ok: true, data: page };
   });
 }
@@ -3014,8 +3063,8 @@ function computeDailySummaryDetail_(dateStr) {
     }
     // Round 18 item 1: itemized per-promotion breakdown ("Pro A (x1)") for
     // the day panel/LINE push, grouped by promo name across all of today's
-    // records — same "group + count" shape the dashboard's byPromotion
-    // aggregation (dashDays_) already uses, just also tracking a
+    // records — same "group + count" shape the dashboard's promotion
+    // breakdown (dashDays_ prm) already uses, just also tracking a
     // per-name occurrence count here since the day panel wants "(xN)".
     if (promo > 0) {
       parseLineItems_(r.PromoJSON).forEach(function (line) {
@@ -3064,35 +3113,10 @@ function getDailySummaryDetail(token, dateStr) {
 function getRecord(token, id) {
   return safeCall_(function () {
     requireAuth_(token, 'staff');
-    var out = recordsForForm_([id])[0];
-    if (!out) throw ValidationError_('ไม่พบข้อมูลการรักษา');
-    return { ok: true, data: out };
-  });
-}
-
-/** Several records as getRecord gives them, reading each sheet once: the จัดยา page fetches the ones it can open ahead of
- * the click. Ids that no longer exist are left out. */
-function getRecords(token, ids) {
-  return safeCall_(function () {
-    requireAuth_(token, 'staff');
-    return { ok: true, data: recordsForForm_((Array.isArray(ids) ? ids : []).slice(0, 50)) };
-  });
-}
-
-function recordsForForm_(ids) {
-  var want = {};
-  ids.forEach(function (id) { want[id] = true; });
-  var rows = getRows_(getSheet_(CONFIG.SHEETS.RECORDS)).filter(function (r) { return want[r.RID]; });
-  if (!rows.length) return [];
-  // Nickname / HN aren't denormalized onto Records (only Name/Phone are) — looked up from Patients
-  // for the record modal/panel ("ชื่อเล่น").
-  var patientById = {};
-  getRows_(getSheet_(CONFIG.SHEETS.PATIENTS)).forEach(function (p) { patientById[p.ID] = p; });
-  return rows.map(function (r) {
-    var out = mapRecordOut_(r), p = patientById[r.PatientID];
-    out.patientNickname = p ? (p.Nickname || '') : '';
-    out.hn = p ? (p.HN || '') : '';
-    return out;
+    var rows = getRows_(getSheet_(CONFIG.SHEETS.RECORDS));
+    var r = rows.filter(function (x) { return x.RID === id; })[0];
+    if (!r) throw ValidationError_('ไม่พบข้อมูลการรักษา');
+    return { ok: true, data: addRecordNames_([mapRecordOut_(r)])[0] };
   });
 }
 
@@ -3235,25 +3259,34 @@ function canulaLines_(record) {
 }
 
 /**
- * รายการยาจากใบเบิก -> the WithdrawJSON lines. Each names a จัดยา-เบิกยา line
- * (withdrawId) that must be this patient's and not taken in by another
- * record; its item and qtyDispensed come from that row (it already left
- * Stock). Not charged — only the used / ยาฝาก split is the client's.
- * ctx: {rid, patientId, wdById}.
+ * รายการยาจากใบเบิก -> {items (the WithdrawJSON lines), salesId}. Each takes part of a ใบจัดยา line: the client sends
+ * {withdrawId, qtyDispensed (จำนวนที่เบิก), qtyDeposit (จำนวนฝาก), expiry}; 0 taken = not on the record. Never more than
+ * is left on the line. All lines are one sales person's — the record's, when it names one. Not charged, no stock move
+ * (the ใบ already took it).
+ * ctx: {wdById, usage (without this record), keepIds: lines this record already had under its current sales person}.
  */
 function withdrawLines_(record, ctx) {
-  var seen = {};
-  if (record.useWithdraw === false) return []; // unticked: the lines go back to waiting
-  return (Array.isArray(record.withdrawItems) ? record.withdrawItems : []).filter(function (it) { return it && it.withdrawId; }).map(function (it, i) {
+  var seen = {}, salesId = String(record.salesId || '');
+  var list = record.useWithdraw === false || !Array.isArray(record.withdrawItems) ? [] : record.withdrawItems;
+  var items = list.filter(function (it) { return it && it.withdrawId && Number(it.qtyDispensed || 0) !== 0; }).map(function (it, i) {
     var line = ' (ยาจากใบเบิก บรรทัดที่ ' + (i + 1) + ')';
     var wd = ctx.wdById[it.withdrawId];
-    if (!wd || wd.PatientID !== ctx.patientId) throw ValidationError_('ไม่พบรายการเบิกยาของคนไข้รายนี้ (อาจถูกลบไปแล้ว)' + line);
-    if (wd.RecordID && wd.RecordID !== ctx.rid) throw ValidationError_('รายการเบิกยา ' + wd.ItemName + ' ถูกบันทึกในการรักษา ' + wd.RecordID + ' แล้ว' + line);
-    if (seen[it.withdrawId]) throw ValidationError_('รายการเบิกยา ' + wd.ItemName + ' ซ้ำ' + line);
+    if (!wd) throw ValidationError_('ไม่พบรายการในใบจัดยา (อาจถูกลบไปแล้ว)' + line);
+    if (seen[it.withdrawId]) throw ValidationError_('รายการจากใบจัดยา ' + wd.ItemName + ' ซ้ำ' + line);
     seen[it.withdrawId] = true;
-    var o = { withdrawId: wd.WithdrawID, itemId: wd.ItemID, name: wd.ItemName, qtyDispensed: Number(wd.Qty) || 0 };
-    return depositSplit_(o, it, line);
+    var qty = requireNumber_(it.qtyDispensed, 'จำนวนที่เบิก' + line, { min: 0 });
+    var left = wdRemaining_(wd, (ctx.usage[wd.WithdrawID] || {}).used);
+    if (qty > left) throw ValidationError_(wd.ItemName + ' (ใบ ' + wdDocNo_(wd) + ') เบิกเกินจำนวนคงเหลือ — คงเหลือ ' + Math.max(0, left) + line);
+    var dep = round2_(requireNumber_(it.qtyDeposit || 0, 'จำนวนฝาก' + line, { min: 0 }));
+    if (dep > qty) throw ValidationError_('จำนวนฝากมากกว่าจำนวนที่เบิก' + line);
+    if (!ctx.keepIds[wd.WithdrawID]) {
+      if (salesId && String(wd.SalesID) !== salesId) throw ValidationError_('ใบจัดยา ' + wdDocNo_(wd) + ' เป็นของเซลล์ ' + wd.SalesName + ' — บันทึกหนึ่งรายการเบิกได้จากใบของเซลล์คนเดียวกับที่เลือกเท่านั้น' + line);
+      salesId = String(wd.SalesID);
+    }
+    var o = { withdrawId: wd.WithdrawID, itemId: wd.ItemID, name: wd.ItemName, qtyDispensed: qty };
+    return depositSplit_(o, { qtyUsed: round2_(qty - dep), expiry: it.expiry }, line);
   });
+  return { items: items, salesId: salesId };
 }
 
 /** Sets qtyUsed / qtyDeposit (= dispensed − used, becomes a ยาฝาก lot) / its expiry on line o from client line it. */
@@ -3374,7 +3407,7 @@ function depositExpired_(lot) {
  */
 function planDeposits_(session, ctx, oldSide, newSide) {
   var sheet = getSheet_(CONFIG.SHEETS.MED_DEPOSITS);
-  var lots = getRows_(sheet).filter(function (r) { return r.PatientID === ctx.patientId; });
+  var lots = getRows_(sheet); // every patient's: a use may take another patient's lot (u.ownerId)
   var byId = {}, changed = {}, added = [];
   lots.forEach(function (l) { byId[l.DepositID] = l; });
   var itemNames = null;
@@ -3382,9 +3415,9 @@ function planDeposits_(session, ctx, oldSide, newSide) {
     if (!itemNames) { itemNames = {}; getRows_(getSheet_(CONFIG.SHEETS.STOCK)).forEach(function (s) { itemNames[s.ItemID] = s.Name; }); }
     return itemNames[itemId] || '';
   };
-  var newLot = function (itemId, expiry, recordId, qty) {
+  var newLot = function (itemId, expiry, recordId, qty, owner) {
     var l = {
-      DepositID: 'DP' + nextSeq_('DEPOSIT', 5), Date: ctx.date || todayStr_(), PatientID: ctx.patientId, PatientName: ctx.patientName || '',
+      DepositID: 'DP' + nextSeq_('DEPOSIT', 5), Date: ctx.date || todayStr_(), PatientID: owner ? owner.ownerId : ctx.patientId, PatientName: owner ? owner.ownerName || '' : ctx.patientName || '',
       ItemName: itemName(itemId), QtyRemaining: 0, CreatedBy: session.username, ItemID: itemId, UpdatedAt: nowStr_(),
       ExpiryDate: expiry || '', RecordID: recordId || '', QtyDeposited: 0
     };
@@ -3393,17 +3426,19 @@ function planDeposits_(session, ctx, oldSide, newSide) {
   };
   var move = function (l, qty) { l.QtyRemaining = round2_((Number(l.QtyRemaining) || 0) + qty); changed[l.DepositID] = l; };
   // The patient's lot of an item that isn't tied to a record (the pre-lot balance rows).
-  var looseLot = function (itemId) {
-    return lots.filter(function (l) { return l.ItemID === itemId && !l.RecordID; })[0] ||
-      lots.filter(function (l) { return l.ItemID === itemId; })[0] || newLot(itemId, '', '', 0);
+  var ownedBy = function (id) { return lots.filter(function (l) { return l.PatientID === id; }); };
+  var looseLot = function (itemId, use) {
+    var owner = use && use.ownerId ? use : null, theirs = ownedBy(owner ? owner.ownerId : ctx.patientId);
+    return theirs.filter(function (l) { return l.ItemID === itemId && !l.RecordID; })[0] ||
+      theirs.filter(function (l) { return l.ItemID === itemId; })[0] || newLot(itemId, '', '', 0, owner);
   };
 
   // 1. Put back what the old version used.
   oldSide.uses.forEach(function (u) {
     if (Array.isArray(u.lots) && u.lots.length) {
-      u.lots.forEach(function (p) { move(byId[p.depositId] || looseLot(u.itemId), Number(p.qty) || 0); });
+      u.lots.forEach(function (p) { move(byId[p.depositId] || looseLot(u.itemId, u), Number(p.qty) || 0); });
     } else {
-      move(looseLot(u.itemId), Number(u.qty) || 0);
+      move(looseLot(u.itemId, u), Number(u.qty) || 0);
     }
   });
 
@@ -3424,7 +3459,7 @@ function planDeposits_(session, ctx, oldSide, newSide) {
   // 3. Take the new uses, earliest expiry first.
   var uses = newSide.uses.map(function (u) {
     var need = Number(u.qty) || 0, taken = [];
-    var avail = lots.filter(function (l) { return l.ItemID === u.itemId && (Number(l.QtyRemaining) || 0) > 0 && !depositExpired_(l); })
+    var avail = ownedBy(u.ownerId || ctx.patientId).filter(function (l) { return l.ItemID === u.itemId && (Number(l.QtyRemaining) || 0) > 0 && !depositExpired_(l); })
       .sort(function (a, b) {
         var ea = dateStr_(a.ExpiryDate) || '9999', eb = dateStr_(b.ExpiryDate) || '9999';
         return ea.localeCompare(eb) || dateStr_(a.Date).localeCompare(dateStr_(b.Date));
@@ -3438,7 +3473,7 @@ function planDeposits_(session, ctx, oldSide, newSide) {
     });
     if (need > 0) {
       var left = round2_((Number(u.qty) || 0) - need);
-      throw ValidationError_('ยาฝาก ' + (u.name || itemName(u.itemId)) + ' ไม่พอ (คงเหลือที่ยังไม่หมดอายุ ' + left + ')');
+      throw ValidationError_('ยาฝาก ' + (u.name || itemName(u.itemId)) + (u.ownerName ? ' ของ ' + u.ownerName : '') + ' ไม่พอ (คงเหลือที่ยังไม่หมดอายุ ' + left + ')');
     }
     return Object.assign({}, u, { lots: taken });
   });
@@ -3516,7 +3551,7 @@ function getDepositMovements(token, id) {
       parseLineItems_(r.DepositUseJSON).forEach(function (u) {
         (u.lots || []).forEach(function (p) {
           var q = Number(p.qty) || 0;
-          if (p.depositId === id && q) { used = round2_(used + q); moves.push({ date: dateStr_(r.Date), sort: '1' + String(r.CreatedAt), label: 'ใช้ยาฝาก', recordId: r.RID, delta: -q }); }
+          if (p.depositId === id && q) { used = round2_(used + q); moves.push({ date: dateStr_(r.Date), sort: '1' + String(r.CreatedAt), label: 'ใช้ยาฝาก' + (r.PatientID !== lot.PatientID ? ' โดย ' + r.PatientName : ''), recordId: r.RID, delta: -q }); }
         });
       });
     });
@@ -3534,6 +3569,77 @@ function getDepositMovements(token, id) {
       deposited: deposited, used: used
     });
     return { ok: true, data: { lot: summary, movements: moves } };
+  });
+}
+
+/**
+ * รายงานการใช้ยาฝาก: one row per use of a ยาฝาก lot by a บันทึกการรักษา; a lot nobody has used is one row with the use
+ * side blank. opts: {dateFrom?, dateTo?, patientId?, q?}. A row is in the range when the deposit or the use is; patientId
+ * (picked from the list) keeps who that patient deposited or used, else q matches the name, HN or phone of either. remaining is the lot's balance now. Uses saved before lots were kept on the
+ * record cannot be tied to a lot and are not listed.
+ */
+function getDepositReport(token, opts) {
+  return safeCall_(function () {
+    requireAuth_(token, 'staff');
+    opts = opts || {};
+    var from = String(opts.dateFrom || ''), to = String(opts.dateTo || '');
+    if (from) requireDateStr_(from, 'วันที่เริ่มต้น');
+    if (to) requireDateStr_(to, 'วันที่สิ้นสุด');
+    if (from && to && from > to) throw ValidationError_('วันที่เริ่มต้นต้องไม่เกินวันที่สิ้นสุด');
+    var inRange = function (d) { return !!d && (!from || d >= from) && (!to || d <= to); };
+    var patients = {}, units = {}, uses = {};
+    getRows_(getSheet_(CONFIG.SHEETS.PATIENTS)).forEach(function (p) { patients[p.ID] = p; });
+    getRows_(getSheet_(CONFIG.SHEETS.STOCK)).forEach(function (x) { units[x.ItemID] = x.Unit || ''; });
+    var who = function (id, name) {
+      var p = patients[id];
+      return { name: p ? patientFullName_(p) : (name || ''), hn: p ? String(p.HN || '') : '', phone: p ? String(p.Phone || '') : '' };
+    };
+    var pid = String(opts.patientId || '');
+    var q = pid ? '' : String(opts.q || '').trim().toLowerCase();
+    var digits = /^[\d\s-]+$/.test(q) ? q.replace(/\D/g, '') : ''; // only a number typed on its own is looked up in the phones
+    var matches = function (w) {
+      return !!w && (w.name.toLowerCase().indexOf(q) > -1 || w.hn.toLowerCase().indexOf(q) > -1 || (!!digits && w.phone.replace(/\D/g, '').indexOf(digits) > -1));
+    };
+    getRows_(getSheet_(CONFIG.SHEETS.RECORDS)).forEach(function (r) {
+      parseLineItems_(r.DepositUseJSON).forEach(function (u) {
+        (u.lots || []).forEach(function (p) {
+          var n = Number(p.qty) || 0;
+          if (!n) return;
+          var list = uses[p.depositId] || (uses[p.depositId] = []);
+          var same = list.filter(function (x) { return x.rid === r.RID; })[0];
+          if (same) same.qty = round2_(same.qty + n);
+          else list.push({ rid: r.RID, date: dateStr_(r.Date), createdAt: String(r.CreatedAt || ''), patientId: r.PatientID, patientName: r.PatientName || '', qty: n });
+        });
+      });
+    });
+    var rows = [];
+    getRows_(getSheet_(CONFIG.SHEETS.MED_DEPOSITS)).forEach(function (lot) {
+      var list = uses[lot.DepositID] || [], date = dateStr_(lot.Date), remaining = Number(lot.QtyRemaining) || 0;
+      var deposited = numOrNull_(lot.QtyDeposited);
+      if (deposited == null) deposited = round2_(list.reduce(function (t, x) { return t + x.qty; }, remaining)); // a lot from before QtyDeposited was kept
+      if (!list.length && !remaining && !deposited) return; // an emptied balance row: nothing to show
+      var owner = who(lot.PatientID, lot.PatientName);
+      list.sort(function (a, b) { return a.date.localeCompare(b.date) || a.createdAt.localeCompare(b.createdAt); });
+      (list.length ? list : [null]).forEach(function (u) {
+        var user = u ? who(u.patientId, u.patientName) : null;
+        if (!(inRange(date) || (u && inRange(u.date)))) return;
+        if (pid && lot.PatientID !== pid && !(u && u.patientId === pid)) return;
+        if (q && !matches(owner) && !matches(user)) return;
+        rows.push({
+          depositId: lot.DepositID, depositDate: date, depositRecordId: lot.RecordID || '', ownerId: lot.PatientID || '', ownerName: owner.name, ownerHn: owner.hn,
+          item: lot.ItemName, unit: units[lot.ItemID] || '', deposited: deposited, remaining: remaining, expired: depositExpired_(lot),
+          useDate: u ? u.date : '', useRecordId: u ? u.rid : '', userName: user ? user.name : '', userHn: user ? user.hn : '', qtyUsed: u ? u.qty : 0
+        });
+      });
+    });
+    // by deposit date, patient and record, so the page can merge their cells; the rows of one lot stay in the order they were used
+    rows.forEach(function (x, i) { x._i = i; });
+    rows.sort(function (a, b) {
+      return a.depositDate.localeCompare(b.depositDate) || String(a.ownerId).localeCompare(String(b.ownerId)) || String(a.depositRecordId).localeCompare(String(b.depositRecordId)) ||
+        a.depositId.localeCompare(b.depositId) || a._i - b._i;
+    });
+    rows.forEach(function (x) { delete x._i; });
+    return { ok: true, data: { rows: rows } };
   });
 }
 
@@ -3569,16 +3675,28 @@ function saveDeposit(token, payload) {
   });
 }
 
-function saveRecord(token, record) {
-  return safeCall_(function () {
+function saveRecord(token, record) { return saveRecord_(token, record, null); }
+
+/**
+ * สร้างบันทึกการรักษาจากใบจัดยานี้: a new ใบจัดยา and the record made from it, saved together — when either is refused
+ * nothing is written. `withdrawal` is as saveMedWithdrawal takes it; `record` as saveRecord takes it, naming the new ใบ's
+ * lines 'pending:<index in withdrawal.lines>'. Returns the record, or {duplicate} for a repeated เลขที่ใบจัดยา.
+ */
+function saveWithdrawalAndRecord(token, withdrawal, record) { return saveRecord_(token, record, withdrawal || {}); }
+
+function saveRecord_(token, record, withdrawal) {
+  var result = safeCall_(function () {
     var session = requireAuth_(token, 'staff');
     // Round 14 item 1.1: หมวดหมู่การรักษา field removed from the modal UI —
     // no longer a required field. ServiceCategory column stays in the
     // schema (append-only discipline) and still stores whatever the client
     // sends (now always '' going forward); old records keep their value.
-    // วิธีชำระเงิน/สถานะการชำระ are set afterwards by payRecord (ขั้นตอนชำระเงิน).
+    // record.payment {status, paymentMethod, payments} saves the payment with the record (see applyPayment_); without it
+    // the stored payment stays (new records: รอชำระ). No patientId: record.newPatient {hn, firstName, lastName, nickname, phone,
+    // dob, gender} is checked like ข้อมูลคนไข้ and written with the record (nothing is written when the record fails).
     // แพทย์ is chosen per หัตถการ/โปร line (one visit may pay several doctors).
-    requireFields_(record, { date: 'วันที่', patientId: 'คนไข้' });
+    requireFields_(record, { date: 'วันที่' });
+    if (!record.patientId && !(record.newPatient && typeof record.newPatient === 'object')) throw ValidationError_('กรุณาเลือกคนไข้ หรือกรอกข้อมูลคนไข้ใหม่');
     requireDateStr_(record.date, 'วันที่');
     // "amount" here is จำนวนเงินหัตถการ — the base procedure price that
     // sales/doctor commission % are computed against: the sum of the
@@ -3608,7 +3726,7 @@ function saveRecord(token, record) {
     // server-side from the line arrays (never trust a client-sent aggregate).
     // รายการยา (medicineLines_) needs the sheets, so it is built inside the lock.
     var ownMedItems = qtyLines_(record.ownMedItems, !!record.useOwnMed, 'ถือยาเข้า', [], false);
-    var depositUseItems = qtyLines_(record.depositUseItems, !!record.useDepositUse, 'ใช้ยาฝาก', ['itemId'], true);
+    var depositUseItems = qtyLines_(record.depositUseItems, !!record.useDepositUse, 'ใช้ยาฝาก', ['itemId', 'ownerId'], true);
     var messengerItems = qtyLines_(record.messengerItems, !!record.useMessenger, 'Messenger/พัสดุ', ['note'], false);
     var otherGroup = sumLineItems_(record.otherItems, !!record.useOther, 'จำนวนเงินอื่นๆ');
     var otherAmount = otherGroup.total;
@@ -3621,9 +3739,39 @@ function saveRecord(token, record) {
       if (seen) return seen;
       var sheet = getSheet_(CONFIG.SHEETS.RECORDS);
       var isNew = !record.id;
+      var newDoc = null;
+      if (withdrawal) {
+        if (!isNew || withdrawal.id) throw ValidationError_('บันทึกพร้อมกันได้เฉพาะใบจัดยาและบันทึกการรักษาใหม่');
+        // sent alone already (the browser held it, then sent it and lost the answer): don't make a second ใบ
+        if (seenSave_(CONFIG.CACHE.WITHDRAW_KEY_PREFIX, withdrawal.clientKey)) throw ValidationError_('ใบจัดยานี้บันทึกไปแล้ว — ปิดฟอร์มนี้ แล้วสร้างบันทึกการรักษาจากใบในรายการ');
+        newDoc = prepareWithdrawal_(session, withdrawal);
+        if (newDoc.duplicate) return { ok: true, data: { duplicate: newDoc.duplicate } };
+        record = Object.assign({}, record, { withdrawItems: (Array.isArray(record.withdrawItems) ? record.withdrawItems : []).map(function (l) {
+          var m = /^pending:(\d+)$/.exec(String(l && l.withdrawId || ''));
+          return m && newDoc.rows[Number(m[1])] ? Object.assign({}, l, { withdrawId: newDoc.rows[Number(m[1])].WithdrawID }) : l;
+        }) });
+      }
       var patientRows = getRows_(getSheet_(CONFIG.SHEETS.PATIENTS));
-      var patient = patientRows.filter(function (p) { return p.ID === record.patientId; })[0];
-      if (!patient) throw ValidationError_('ไม่พบข้อมูลคนไข้ที่เลือก');
+      var patient = record.patientId ? patientRows.filter(function (p) { return p.ID === record.patientId; })[0] : null;
+      if (record.patientId && !patient) throw ValidationError_('ไม่พบข้อมูลคนไข้ที่เลือก');
+      var newPatient = patient ? null : patientRowFrom_(record.newPatient, patientRows, ''); // written only once everything else has passed
+      patient = patient || newPatient;
+      var existing = null;
+      if (!isNew) {
+        existing = getRows_(sheet).filter(function (r) { return r.RID === record.id; })[0];
+        if (!existing) throw ValidationError_('ไม่พบข้อมูลการรักษาที่จะแก้ไข');
+        requireAdminIfPaid_(session, existing);
+        requireSameVersion_(record.version, existing);
+      }
+      var rid = isNew ? ('R' + nextSeq_('RECORD', 6)) : record.id;
+
+      // รายการยาจากใบเบิก — first, because the ใบ decides the sales person of a record that names none.
+      var wdById = {};
+      getRows_(getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS)).concat(newDoc ? newDoc.rows : []).forEach(function (w) { wdById[w.WithdrawID] = w; });
+      var keepIds = {};
+      if (existing && String(existing.SalesID || '') === String(record.salesId || '')) parseLineItems_(existing.WithdrawJSON).forEach(function (l) { keepIds[l.withdrawId] = true; });
+      var withdraw = withdrawLines_(record, { wdById: wdById, usage: withdrawUsage_(getRows_(sheet), rid), keepIds: keepIds });
+      var withdrawItems = withdraw.items, salesId = withdraw.salesId;
 
       var doctorById = {};
       getRows_(getSheet_(CONFIG.SHEETS.DOCTORS)).forEach(function (d) { doctorById[d.DoctorID] = d; });
@@ -3637,9 +3785,9 @@ function saveRecord(token, record) {
       var doctorEntries = [];
 
       var salesName = '', sales = null;
-      if (record.salesId) {
+      if (salesId) {
         var salesRows = getRows_(getSheet_(CONFIG.SHEETS.SALES));
-        sales = salesRows.filter(function (s) { return s.SalesID === record.salesId; })[0];
+        sales = salesRows.filter(function (s) { return s.SalesID === salesId; })[0];
         salesName = sales ? sales.Name : '';
       }
 
@@ -3665,20 +3813,11 @@ function saveRecord(token, record) {
       }
       promoAmount = round2_(promoAmount);
 
-      if (!isNew) {
-        var existingRows = getRows_(sheet);
-        var existing = existingRows.filter(function (r) { return r.RID === record.id; })[0];
-        if (!existing) throw ValidationError_('ไม่พบข้อมูลการรักษาที่จะแก้ไข');
-        // The form was filled from an older copy (held in the browser, or another device saved meanwhile): saving it
-        // would put the old values back. A page from before `version` existed sends none.
-        if (record.version && record.version !== recordVersion_(existing)) throw ValidationError_('บันทึกนี้ถูกแก้ไขไปแล้วหลังจากที่เปิดฟอร์ม — กรุณาปิดแล้วเปิดใหม่ แล้วแก้อีกครั้ง');
-        // Editing a record keeps the sales % it was saved with; only picking a
-        // different sales person takes that person's current rate.
-        if (sales && existing.SalesID === sales.SalesID && existing.SalesCommissionPct !== '' && existing.SalesCommissionPct != null) {
-          sales = Object.assign({}, sales, { CommissionRate: Number(existing.SalesCommissionPct) || 0 });
-        }
+      // Editing a record keeps the sales % it was saved with; only picking a
+      // different sales person takes that person's current rate.
+      if (existing && sales && existing.SalesID === sales.SalesID && existing.SalesCommissionPct !== '' && existing.SalesCommissionPct != null) {
+        sales = Object.assign({}, sales, { CommissionRate: Number(existing.SalesCommissionPct) || 0 });
       }
-      var rid = isNew ? ('R' + nextSeq_('RECORD', 6)) : record.id;
 
       // รายการหัตถการ — name/price re-read from the Procedures sheet; only the
       // line's amount (pre-filled from the price, editable) is the client's.
@@ -3705,36 +3844,26 @@ function saveRecord(token, record) {
         return o;
       });
 
-      var wdSheet = getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS);
-      var wdRows = getRows_(wdSheet), wdById = {}, stockById = {};
-      wdRows.forEach(function (w) { wdById[w.WithdrawID] = w; });
+      var stockById = {};
       getRows_(getSheet_(CONFIG.SHEETS.STOCK)).forEach(function (s) { stockById[s.ItemID] = s; });
       var medicineGroup = medicineLines_(record, { stockById: stockById, oldLines: isNew ? [] : parseLineItems_(existing.MedicineJSON) });
-      var withdrawItems = withdrawLines_(record, { rid: rid, patientId: patient.ID, wdById: wdById });
       var oralGroup = oralMedLines_(record, { stockById: stockById });
 
       var salesPct = sales ? (Number(sales.CommissionRate) || 0) : 0;
       var doctorShares = buildDoctorShares_(doctorEntries, doctorById);
-      // สถานะการรักษา: a save keeps the record's step; "บันทึกการรักษา" (record.complete) moves it on to
-      // รอชำระเงิน; a record made by hand (no จัดยา-เบิกยา first) starts at พบแพทย์. Paying makes it เสร็จสิ้น.
-      var visitFields = isNew
-        ? { VisitStatus: 'dispensed', QueueDate: '', QueueDoctor: '', QueuePay: '', VisitDoctorID: '', VisitDoctorName: '' }
-        : { VisitStatus: visitStatusOf_(existing), QueueDate: existing.QueueDate || '', QueueDoctor: existing.QueueDoctor || '', QueuePay: existing.QueuePay || '', VisitDoctorID: existing.VisitDoctorID || '', VisitDoctorName: existing.VisitDoctorName || '' };
-
       var obj = {
         RID: rid,
         Date: record.date, PatientID: patient.ID, PatientName: patientFullName_(patient),
         Phone: patient.Phone, ServiceCategory: record.serviceCategory || '', Detail: record.detail || '',
-        SalesID: record.salesId || '', SalesName: salesName,
-        // Payment fields only change through payRecord.
-        PaymentMethod: isNew ? '' : existing.PaymentMethod, SuppliesJSON: JSON.stringify(supplies),
+        SalesID: salesId, SalesName: salesName,
+        // Payment fields only change through applyPayment_ (below, or payRecord).
+        PaymentMethod: isNew ? '' : existing.PaymentMethod, PaymentJSON: isNew ? '' : (existing.PaymentJSON || ''), SuppliesJSON: JSON.stringify(supplies),
         UseCanula: record.useCanula ? 'TRUE' : 'FALSE', CanulaAmount: record.useCanula ? canulaAmount : 0, CanulaJSON: JSON.stringify(canulaItemsOut),
         Amount: amount, Status: isNew ? 'unpaid' : (existing.Status || 'unpaid'), ReceiptNo: isNew ? '' : (existing.ReceiptNo || ''),
         Note: record.note || '', CreatedBy: isNew ? session.username : (existing.CreatedBy || session.username),
         CreatedAt: isNew ? nowStr_() : (existing.CreatedAt || nowStr_()), UpdatedAt: nowStr_(),
         OtherAmount: otherAmount,
         SalesCommissionPct: salesPct, SalesShare: round2_((amount + (record.useCanula ? canulaAmount : 0)) * salesPct / 100),
-        VisitStatus: visitFields.VisitStatus, QueueDate: visitFields.QueueDate, QueueDoctor: visitFields.QueueDoctor, QueuePay: visitFields.QueuePay, VisitDoctorID: visitFields.VisitDoctorID, VisitDoctorName: visitFields.VisitDoctorName,
         UsePromo: record.usePromo ? 'TRUE' : 'FALSE', PromoJSON: JSON.stringify(promoOut), PromoAmount: promoAmount,
         UseMedicine: medicineGroup.items.length ? 'TRUE' : 'FALSE', MedicineJSON: JSON.stringify(medicineGroup.items), MedicineAmount: medicineGroup.total,
         UseOralMed: oralGroup.items.length ? 'TRUE' : 'FALSE', OralMedJSON: JSON.stringify(oralGroup.items), OralMedAmount: oralGroup.total,
@@ -3753,16 +3882,16 @@ function saveRecord(token, record) {
         WithdrawJSON: JSON.stringify(withdrawItems)
       };
       applyDoctorShares_(obj, doctorShares); // DoctorID/DoctorName/shares/ClinicShare
-      // Made by hand: the customer is already with the doctor of its first หัตถการ/โปร line (if any).
-      var firstDoctor = doctorEntries.length ? doctorById[doctorEntries[0].doctorId] : null;
-      var firstDoctorRef = firstDoctor ? { id: firstDoctor.DoctorID, name: firstDoctor.Name } : null;
-      if (isNew) applyVisitStatus_(obj, 'with_doctor', record.date, false, firstDoctorRef || { id: '', name: '' });
-      // สถานะหลังบันทึก = the form's dropdown (saveStatus); an older client's complete means รอชำระเงิน. A paid record stays เสร็จสิ้น.
-      // พบแพทย์ without a doctor on the record takes the first หัตถการ/โปร line's doctor.
-      var saveStatus = record.saveStatus ? String(record.saveStatus) : (record.complete ? 'waiting_payment' : '');
-      if (saveStatus === 'with_doctor' && !obj.VisitDoctorID && !firstDoctorRef && visitStatusOf_(obj) !== 'with_doctor') throw ValidationError_('เลือก "พบแพทย์" ได้เมื่อมีรายการหัตถการ/โปรที่ระบุแพทย์ — หรือเปลี่ยนสถานะจากเมนูจัดการที่หน้าบันทึกการรักษา');
-      if (saveStatus && visitStatusOf_(obj) !== 'completed') applyVisitStatus_(obj, saveStatus, todayStr_(), false, saveStatus === 'with_doctor' && !obj.VisitDoctorID ? firstDoctorRef : null);
-      obj.VisitStatus = visitStatusOf_(obj);
+      // รายการใช้ยาฝาก: a line may take another patient's ยาฝาก (ownerId); the patient's own lines carry no owner.
+      depositUseItems.forEach(function (l) {
+        if (!l.ownerId || l.ownerId === patient.ID) { delete l.ownerId; return; }
+        var owner = patientRows.filter(function (p) { return p.ID === l.ownerId; })[0];
+        if (!owner) throw ValidationError_('ไม่พบข้อมูลเจ้าของยาฝาก');
+        l.ownerName = (owner.FirstName + ' ' + owner.LastName).trim();
+      });
+      obj.DepositUseJSON = JSON.stringify(depositUseItems);
+      if (record.payment) applyPayment_(obj, record.payment);
+      obj.VisitStatus = obj.Status === 'paid' ? 'completed' : 'waiting_payment';
 
       // ยาฝาก + Stock before the record itself: both throw before writing
       // anything if a deposit lot would go negative / an item is missing.
@@ -3772,8 +3901,12 @@ function saveRecord(token, record) {
         isNew ? { deposits: {}, uses: [] } : recordDepositSide_(existing), recordDepositSide_(obj));
       if (isTrue_(obj.StockApplied)) obj.DepositUseJSON = JSON.stringify(depositPlan.uses);
       applyStockEffects_(session, isNew ? {} : recordStockEffects_(existing), recordStockEffects_(obj), label);
+      if (newDoc) {
+        newDoc.commit(); // nothing in it can be refused any more
+        keepSave_(CONFIG.CACHE.WITHDRAW_KEY_PREFIX, withdrawal.clientKey, { ok: true, data: { docId: newDoc.batchId, docNo: newDoc.docNo } });
+      }
+      if (newPatient) addPatient_(session, newPatient);
       depositPlan.commit();
-      linkWithdrawals_(wdSheet, wdRows, rid, withdrawItems);
 
       if (isNew) {
         appendRow_(sheet, CONFIG.HEADERS.Records, obj);
@@ -3819,6 +3952,7 @@ function saveRecord(token, record) {
       lock.releaseLock();
     }
   });
+  return withFresh_(token, result, record && record.want);
 }
 
 function deleteRecord(token, id) {
@@ -3832,14 +3966,12 @@ function deleteRecord(token, id) {
       var existing = rows.filter(function (r) { return r.RID === id; })[0];
       if (!existing) throw ValidationError_('ไม่พบข้อมูลการรักษา');
       // Put back whatever this record took out of Stock / moved in ยาฝาก
-      // (throws, deleting nothing, if its deposited medicine was already used),
-      // and its จัดยา-เบิกยา lines go back to waiting for a record.
+      // (throws, deleting nothing, if its deposited medicine was already used).
+      // What it took from ใบจัดยา is left on them again simply by its going.
       var depositPlan = planDeposits_(session, { rid: id, date: dateStr_(existing.Date), patientId: existing.PatientID, patientName: existing.PatientName },
         recordDepositSide_(existing), { deposits: {}, uses: [] });
       applyStockEffects_(session, recordStockEffects_(existing), {}, 'ลบบันทึกการรักษา ' + id + ' · ' + existing.PatientName);
       depositPlan.commit();
-      var wdSheet = getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS);
-      linkWithdrawals_(wdSheet, getRows_(wdSheet), id, []);
       deleteRowByIndex_(sheet, existing._row);
       // The deleted record's share of the daily minimum (if any) needs to
       // be re-distributed among whatever's left in each doctor's group.
@@ -3874,8 +4006,22 @@ function assignReceiptNo_(rid) {
   if (!record) throw ValidationError_('ไม่พบข้อมูลการรักษา');
   var receiptNo = record.ReceiptNo;
   if (!receiptNo) {
-    receiptNo = generateReceiptNo_();
-    updateRowByIndex_(sheet, CONFIG.HEADERS.Records, record._row, Object.assign({}, record, { ReceiptNo: receiptNo, UpdatedAt: nowStr_() }));
+    var issued = generateReceiptNo_();
+    // The row is read again under the lock: a save from another device while the number was issued must not be undone.
+    // UpdatedAt stays: it is the version an open form saves against, and the number is not something the form sends.
+    var lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      var now = getRows_(sheet).filter(function (r) { return r.RID === rid; })[0];
+      if (!now) throw ValidationError_('ไม่พบข้อมูลการรักษา');
+      receiptNo = now.ReceiptNo; // printed meanwhile from another device: that number stands
+      if (!receiptNo) {
+        receiptNo = issued;
+        updateRowByIndex_(sheet, CONFIG.HEADERS.Records, now._row, Object.assign({}, now, { ReceiptNo: receiptNo }));
+      }
+    } finally {
+      lock.releaseLock();
+    }
   }
   return receiptNo;
 }
@@ -3911,19 +4057,13 @@ function issueReceipt(token, rid) {
 }
 
 /**
- * ขั้นตอนชำระเงิน — the last step of a treatment record. payload:
- * {status: 'paid'|'unpaid'|'cancelled', paymentMethod, payments?: [{method, amount}] (2+ methods, adding up to the
- * bill)}. Only a payment marked paid changes the method. Moving into or out of
- * ยกเลิก changes the doctor's daily-minimum group, so that is recomputed.
+ * ชำระเงิน from the record list / panel; payload: see applyPayment_. Moving into or out of ยกเลิก changes the doctor's
+ * daily-minimum group, so that is recomputed.
  */
 function payRecord(token, rid, payload) {
-  return safeCall_(function () {
+  var result = safeCall_(function () {
     var session = requireAuth_(token, 'staff');
     payload = payload || {};
-    var status = payload.status || 'paid';
-    if (['paid', 'unpaid', 'cancelled'].indexOf(status) === -1) throw ValidationError_('สถานะการชำระเงินไม่ถูกต้อง');
-    var split = (Array.isArray(payload.payments) ? payload.payments : []).filter(function (p) { return p && p.method; });
-    if (status === 'paid' && split.length < 2) requireFields_(payload, { paymentMethod: 'วิธีชำระเงิน' });
     var lock = LockService.getScriptLock();
     lock.waitLock(30000);
     try {
@@ -3932,40 +4072,21 @@ function payRecord(token, rid, payload) {
       var sheet = getSheet_(CONFIG.SHEETS.RECORDS);
       var record = getRowById_(sheet, CONFIG.HEADERS.Records, rid);
       if (!record) throw ValidationError_('ไม่พบข้อมูลการรักษา');
+      requireAdminIfPaid_(session, record);
+      requireSameVersion_(payload.version, record);
       var oldStatus = record.Status || 'unpaid';
-      var updated = Object.assign({}, record, { Status: status, UpdatedAt: nowStr_() });
-      if (status === 'paid' && split.length > 1) {
-        var collected = recordCollected_(record), seen = {};
-        split = split.map(function (p, i) {
-          var m = String(p.method);
-          if (PAY_METHODS_.indexOf(m) === -1) throw ValidationError_('วิธีชำระเงินไม่ถูกต้อง: ' + m);
-          if (seen[m]) throw ValidationError_('เลือกวิธีชำระเงินซ้ำ: ' + m);
-          seen[m] = true;
-          var label = 'ยอดชำระ' + m + ' (บรรทัดที่ ' + (i + 1) + ')', amt = round2_(requireNumber_(p.amount, label));
-          if (!(amt > 0)) throw ValidationError_(label + ' ต้องมากกว่า 0');
-          return { method: m, amount: amt };
-        });
-        var sum = round2_(split.reduce(function (s2, p) { return s2 + p.amount; }, 0));
-        if (Math.round(sum * 100) !== Math.round(collected * 100)) throw ValidationError_('ยอดชำระรวม ' + moneyFmt_(sum) + ' บาท ไม่ตรงกับยอดที่ต้องชำระ ' + moneyFmt_(collected) + ' บาท');
-        updated.PaymentJSON = JSON.stringify(split);
-        updated.PaymentMethod = payLabel_(split);
-      } else if (status === 'paid') {
-        if (PAY_METHODS_.indexOf(String(payload.paymentMethod)) === -1) throw ValidationError_('วิธีชำระเงินไม่ถูกต้อง');
-        updated.PaymentJSON = '';
-        updated.PaymentMethod = String(payload.paymentMethod);
-      }
-      // Paid = เสร็จสิ้น; taking a payment back puts it at รอชำระเงิน again.
-      if (status === 'paid') updated.VisitStatus = 'completed';
-      else if (status === 'unpaid' && String(record.VisitStatus || '') === 'completed') updated.VisitStatus = 'waiting_payment';
+      var updated = Object.assign({}, record, { UpdatedAt: nowStr_() });
+      applyPayment_(updated, payload);
       updateRowByIndex_(sheet, CONFIG.HEADERS.Records, record._row, updated);
-      if ((oldStatus === 'cancelled') !== (status === 'cancelled')) recomputeRecordDoctors_(null, updated);
-      writeAudit_(session, 'PAY', 'Record', rid, status + ' ' + (updated.PaymentMethod || ''));
+      if ((oldStatus === 'cancelled') !== (updated.Status === 'cancelled')) recomputeRecordDoctors_(null, updated);
+      writeAudit_(session, 'PAY', 'Record', rid, updated.Status + ' ' + (updated.PaymentMethod || ''));
       bumpDashboardCacheVersion_();
       return keepSave_(CONFIG.CACHE.PAY_KEY_PREFIX, payload.clientKey, { ok: true, data: mapRecordOut_(updated) });
     } finally {
       lock.releaseLock();
     }
   });
+  return withFresh_(token, result, payload && payload.want);
 }
 
 /** Builds the data object handed to Receipt.html for rendering / printing. */
@@ -3976,7 +4097,7 @@ function buildReceiptData_(rid) {
   var settingsRows = getRows_(getSheet_(CONFIG.SHEETS.CLINIC_SETTINGS));
   var clinicInfo = {};
   settingsRows.forEach(function (row) { clinicInfo[row.Key] = row.Value; });
-  // Inline the logo as base64 for the same reason as getPhotoUrl / getLoginImage
+  // Inline the logo as base64 for the same reason as getPhotoUrl
   // (Receipt.html is rendered server-side via doGet, so this is the one
   // spot that can fetch the blob before the page is ever sent to a browser).
   clinicInfo.logoUrl = '';
@@ -4031,9 +4152,10 @@ function buildReceiptData_(rid) {
    ====================================================================== */
 
 /* ======================================================================
-   จัดยา-เบิกยา — MedWithdrawals. Medicine taken out of clinic stock for a
-   patient by a sales person (step 2 of the flow). Each line then waits for
-   the patient's บันทึกการรักษา to charge it (RecordID). ราคาทุน is admin-only.
+   ใบจัดยา — MedWithdrawals. Medicine a sales person takes out of clinic stock,
+   with no patient yet; each บันทึกการรักษา then takes what it uses from it
+   (WithdrawJSON). The whole ใบ, less คืนยา, is what the sales person is charged.
+   ราคาทุน is admin-only.
    ====================================================================== */
 
 /** A JSON array of Drive file ids (รูปยาที่เบิก) -> a clean array. */
@@ -4053,284 +4175,284 @@ function cleanPhotoIds_(list) {
   return out;
 }
 
-/** `showCost` must only be true for admins. */
-function mapWithdrawalOut_(w, showCost, stockById) {
+/** One save of จัดยา = one ใบ: its lines share BatchID (rows from before it: date + patient + sales). */
+function wdDocId_(w) { return String(w.BatchID || ('K|' + dateStr_(w.Date) + '|' + w.PatientID + '|' + w.SalesID)); }
+/** เลขที่ใบจัดยา as typed; a ใบ from before it was typed shows its running BatchID. */
+function wdDocNo_(w) { return String(w.DocNo || w.BatchID || w.WithdrawID); }
+
+/**
+ * {WithdrawID: {used, records, uses}} — what the บันทึกการรักษา in `records` (but `skipRid`) took from the ใบ lines.
+ * uses: one per record line, oldest first — {rid, date, patientId, patientName, qty (taken from the ใบ), deposit (of it, ฝาก), status}.
+ */
+function withdrawUsage_(records, skipRid) {
+  var map = {};
+  records.forEach(function (r) {
+    if (skipRid && r.RID === skipRid) return;
+    parseLineItems_(r.WithdrawJSON).forEach(function (l) {
+      if (!l.withdrawId) return;
+      var u = map[l.withdrawId] || (map[l.withdrawId] = { used: 0, records: [], uses: [] });
+      var qty = Number(l.qtyDispensed) || 0;
+      u.used = round2_(u.used + qty);
+      u.records.push(r);
+      u.uses.push({ rid: r.RID, date: dateStr_(r.Date), createdAt: String(r.CreatedAt || ''), patientId: r.PatientID || '', patientName: r.PatientName || '', qty: qty, deposit: Number(l.qtyDeposit) || 0, status: r.Status || '' });
+    });
+  });
+  Object.keys(map).forEach(function (k) {
+    map[k].uses.sort(function (a, b) { return a.date.localeCompare(b.date) || a.createdAt.localeCompare(b.createdAt); });
+  });
+  return map;
+}
+/** A line's uses for the client, each with the patient's HN (`hnById` from patientHnById_). */
+function wdUsesOut_(usage, withdrawId, hnById) {
+  return ((usage[withdrawId] || {}).uses || []).map(function (x) {
+    return { rid: x.rid, date: x.date, patientId: x.patientId, patientName: x.patientName, hn: (hnById || {})[x.patientId] || '', qty: x.qty, deposit: x.deposit, status: x.status };
+  });
+}
+/** Everything ever taken from a line: by the records in `usage` plus those since moved away (ArchivedUsedQty). */
+function wdTaken_(w, usage) { return round2_(((usage[w.WithdrawID] || {}).used || 0) + (Number(w.ArchivedUsedQty) || 0)); }
+/** คงเหลือ of a ใบ line; `used` = what the live records took. */
+function wdRemaining_(w, used) { return round2_((Number(w.Qty) || 0) - (Number(w.ReturnedQty) || 0) - (Number(w.ArchivedUsedQty) || 0) - (used || 0)); }
+
+/**
+ * ใบ lines that stay while some records leave (backup, ลบข้อมูลก่อนวันนี้) remember what those had taken:
+ * {rows: copies with ArchivedUsedQty raised, changed}.
+ */
+function carryWithdrawUsage_(keptLines, goneRecords) {
+  var gone = withdrawUsage_(goneRecords), changed = false;
+  var rows = keptLines.map(function (w) {
+    var u = gone[w.WithdrawID];
+    if (!u || !u.used) return w;
+    changed = true;
+    return Object.assign({}, w, { ArchivedUsedQty: round2_((Number(w.ArchivedUsedQty) || 0) + u.used) });
+  });
+  return { rows: rows, changed: changed };
+}
+
+/** One ใบ line for the client (`showCost` must only be true for admins). จำนวนเงิน is on what was not returned. */
+function mapWithdrawalOut_(w, usage, showCost, stockById, hnById) {
+  var qty = Number(w.Qty) || 0, returned = Number(w.ReturnedQty) || 0;
   var out = {
-    id: w.WithdrawID, date: dateStr_(w.Date), patientId: w.PatientID, patientName: w.PatientName, phone: w.Phone,
-    salesId: w.SalesID, salesName: w.SalesName, itemId: w.ItemID, itemName: w.ItemName, qty: Number(w.Qty) || 0,
-    recordId: w.RecordID || '', note: w.Note || '', createdBy: w.CreatedBy, photoIds: parseIdList_(w.PhotoFileIds)
+    id: w.WithdrawID, itemId: w.ItemID, itemName: w.ItemName, qty: qty, returned: returned,
+    used: wdTaken_(w, usage), remaining: wdRemaining_(w, (usage[w.WithdrawID] || {}).used),
+    archived: Number(w.ArchivedUsedQty) || 0 // taken by records since moved to a backup
   };
+  if (hnById) out.uses = wdUsesOut_(usage, w.WithdrawID, hnById);
   if (showCost) {
     out.unitCost = snapUnitCost_(w.UnitCost, (stockById || {})[w.ItemID]);
-    out.amount = out.unitCost === (Number(w.UnitCost) || 0) ? Number(w.Amount) || 0 : round2_(out.qty * out.unitCost);
+    out.amount = round2_((qty - returned) * out.unitCost);
   }
   return out;
 }
 
 /**
- * Points the withdrawals record `rid` took in (its WithdrawJSON lines) at it
- * (RecordID = rid); any that pointed at rid but no longer appear go back to
- * waiting (RecordID blank). Their ราคาขาย stays what was set at จัดยา-เบิกยา —
- * the record doesn't charge them. Must run inside the script lock.
+ * The MedWithdrawals rows as ใบ, newest first: {docId, docNo, date, salesId, salesName, patientName (ใบ from before),
+ * note, photoIds, remaining, lines, records: [{id, patientName, date}] that took from it}.
  */
-function linkWithdrawals_(sheet, rows, rid, withdrawItems) {
-  var taken = {};
-  (withdrawItems || []).forEach(function (l) { taken[l.withdrawId] = true; });
-  rows.forEach(function (w) {
-    var want = taken[w.WithdrawID] ? rid : (w.RecordID === rid ? '' : w.RecordID);
-    if (want !== (w.RecordID || '')) updateRowByIndex_(sheet, CONFIG.HEADERS.MedWithdrawals, w._row, Object.assign({}, w, { RecordID: want }));
+function withdrawDocs_(rows, usage, showCost, stockById, hnById) {
+  var docs = {}, order = [];
+  rows.slice().sort(function (a, b) { return String(a.CreatedAt).localeCompare(String(b.CreatedAt)) || String(a.WithdrawID).localeCompare(String(b.WithdrawID)); }).forEach(function (w) {
+    var key = wdDocId_(w), d = docs[key];
+    if (!d) {
+      d = docs[key] = { docId: key, docNo: wdDocNo_(w), date: dateStr_(w.Date), salesId: w.SalesID, salesName: w.SalesName || '', patientName: w.PatientName || '', note: w.Note || '', createdAt: String(w.CreatedAt), photoIds: [], remaining: 0, lines: [], records: [] };
+      order.push(d);
+    }
+    var line = mapWithdrawalOut_(w, usage, showCost, stockById, hnById);
+    d.lines.push(line);
+    d.remaining = round2_(d.remaining + Math.max(0, line.remaining));
+    if (!d.note && w.Note) d.note = w.Note;
+    if (!d.photoIds.length) d.photoIds = parseIdList_(w.PhotoFileIds); // รูปยาที่เบิก, kept on every line of the ใบ
+    ((usage[w.WithdrawID] || {}).records || []).forEach(function (r) {
+      if (!d.records.some(function (x) { return x.id === r.RID; })) d.records.push({ id: r.RID, patientName: r.PatientName || '', date: dateStr_(r.Date) });
+    });
   });
+  return order.sort(function (a, b) { return b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt); });
 }
 
-/** The patient's จัดยา-เบิกยา lines no record has charged yet — the record modal pre-fills its รายการยา from these. */
-function listPendingWithdrawals(token, patientId) {
+function stockRowsById_() {
+  var map = {};
+  getRows_(getSheet_(CONFIG.SHEETS.STOCK)).forEach(function (s) { map[s.ItemID] = s; });
+  return map;
+}
+
+/** The ใบ a treatment record can take from: those with something left, plus those the record itself already takes from. */
+function openDocs_(medRows, records, recordId) {
+  var mine = {};
+  records.forEach(function (r) { if (recordId && r.RID === recordId) parseLineItems_(r.WithdrawJSON).forEach(function (l) { mine[l.withdrawId] = true; }); });
+  var docs = withdrawDocs_(medRows, withdrawUsage_(records, recordId), false);
+  return docs.filter(function (d) { return d.remaining > 0 || d.lines.some(function (l) { return mine[l.id]; }); });
+}
+/**
+ * The ใบ the record form can take from: those with something left, plus any the record being edited (`recordId`)
+ * already took from. Quantities leave that record's own out, so what it holds counts as available to it.
+ */
+function listOpenWithdrawals(token, recordId) {
   return safeCall_(function () {
     requireAuth_(token, 'staff');
-    var stockById = {};
-    getRows_(getSheet_(CONFIG.SHEETS.STOCK)).forEach(function (s) { stockById[s.ItemID] = s; });
-    var rows = getRows_(getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS)).filter(function (w) { return w.PatientID === patientId && !w.RecordID; });
-    rows.sort(function (a, b) { return String(a.CreatedAt).localeCompare(String(b.CreatedAt)); });
-    return { ok: true, data: rows.map(function (w) { return mapWithdrawalOut_(w, false, stockById); }) };
+    return { ok: true, data: openDocs_(getRows_(getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS)), usageRecords_(), recordId) };
   });
 }
 
+/** เมนู ใบจัดยา — opts.filters: {q (เลขที่ / เซลล์ / ยา / คนไข้ / HN / เลขที่บันทึก), salesId, state: 'open' (มีคงเหลือ) | 'done' (หมดแล้ว)}. Pages by ใบ. */
 function listMedWithdrawals(token, opts) {
   return safeCall_(function () {
     var session = requireAuth_(token, 'staff');
     opts = opts || {};
     var filters = compactFilters_(opts.filters);
-    var rows = getRows_(getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS));
-    var hnById = patientHnById_();
+    var medRows = getRows_(getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS)), records = usageRecords_();
+    var docs = withdrawDocs_(medRows, withdrawUsage_(records), session.level === 'admin', stockRowsById_(), patientHnById_());
     if (filters.q) {
-      var q = String(filters.q).trim().toLowerCase(), qDigits = q.replace(/[^\d]/g, '');
-      rows = rows.filter(function (r) {
-        return String(r.PatientName).toLowerCase().indexOf(q) > -1 || (qDigits && String(r.Phone).replace(/[^\d]/g, '').indexOf(qDigits) > -1) ||
-          String(hnById[r.PatientID] || '').toLowerCase().indexOf(q) > -1;
+      var q = String(filters.q).trim().toLowerCase();
+      docs = docs.filter(function (d) {
+        var words = [d.docNo, d.salesName, d.patientName];
+        d.lines.forEach(function (l) { words.push(l.itemName); (l.uses || []).forEach(function (u) { words.push(u.patientName, u.hn, u.rid); }); });
+        return words.some(function (t) { return String(t || '').toLowerCase().indexOf(q) > -1; });
       });
     }
-    if (filters.salesId) rows = rows.filter(function (r) { return r.SalesID === filters.salesId; });
-    var showCost = session.level === 'admin';
-    var stockById = {};
-    getRows_(getSheet_(CONFIG.SHEETS.STOCK)).forEach(function (s) { stockById[s.ItemID] = s; });
-    // One entry per save (BatchID; rows from before it share date + patient +
-    // sales): the list shows the patient/sales/status once with a row per ยา,
-    // and pages by these groups so a save never splits across pages.
-    var groups = {}, order = [];
-    var recStatus = {};
-    getColumnRows_(getSheet_(CONFIG.SHEETS.RECORDS), ['Status', 'VisitStatus']).forEach(function (rr) { recStatus[rr.RID] = visitStatusOf_(rr); });
-    rows.sort(function (a, b) { return String(a.CreatedAt).localeCompare(String(b.CreatedAt)) || String(a.WithdrawID).localeCompare(String(b.WithdrawID)); });
-    rows.forEach(function (r) {
-      var key = r.BatchID || (dateStr_(r.Date) + '|' + r.PatientID + '|' + r.SalesID);
-      var g = groups[key];
-      if (!g) {
-        g = groups[key] = { id: key, date: dateStr_(r.Date), patientId: r.PatientID, hn: hnById[r.PatientID] || '', patientName: r.PatientName, phone: r.Phone, salesId: r.SalesID, salesName: r.SalesName, note: r.Note || '', createdAt: String(r.CreatedAt), lines: [] };
-        order.push(g);
-      }
-      var out = mapWithdrawalOut_(r, showCost, stockById);
-      out.recordStatus = recStatus[r.RecordID] || 'dispensed'; // same words as the record's สถานะการรักษา; no record yet = จัดยาแล้ว
-      g.lines.push(out);
-      g.createdAt = String(r.CreatedAt);
-      if (!g.note && r.Note) g.note = r.Note;
-      if (!g.photoIds && out.photoIds.length) g.photoIds = out.photoIds; // รูปยาที่เบิก, kept on every line of the save
-    });
-    order.forEach(function (g) { g.photoIds = g.photoIds || []; });
-    // สถานะ (filter): the step of the group's record(s) — the earliest one if its lines sit on different records.
-    order.forEach(function (g) {
-      g.visitStatus = g.lines.reduce(function (min, l) { return VISIT_FLOW_.indexOf(l.recordStatus) < VISIT_FLOW_.indexOf(min) ? l.recordStatus : min; }, 'completed');
-    });
-    if (filters.visitStatus) order = order.filter(function (g) { return g.visitStatus === filters.visitStatus; });
-    order.sort(function (a, b) { return b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt); });
-    return { ok: true, data: paginate_(order, opts.page, opts.pageSize) };
+    if (filters.salesId) docs = docs.filter(function (d) { return d.salesId === filters.salesId; });
+    if (filters.state === 'open') docs = docs.filter(function (d) { return d.remaining > 0; });
+    else if (filters.state === 'done') docs = docs.filter(function (d) { return d.remaining <= 0; });
+    var page = paginate_(docs, opts.page, opts.pageSize);
+    page.openDocs = openDocs_(medRows, records, ''); // for the record form, so opening one asks nothing
+    return { ok: true, data: page };
   });
 }
 
 /**
- * Moves a treatment record to another step: to = 'dispensed' | 'waiting_doctor' | 'with_doctor' | 'waiting_payment'.
- * Arriving (รอพบแพทย์) takes today's next queue number, and a record dispensed on an earlier day takes today as its
- * treatment date; พบแพทย์ needs the doctor (doctorId) the customer goes in to see.
+ * One ใบจัดยา save, inside the caller's lock: checks everything and builds the rows (their ids too) without writing;
+ * commit() writes. Returns {duplicate} when the เลขที่ is already used and that was not accepted, else {batchId, docNo, rows, commit}.
  */
-function setVisitStatus(token, rid, to, doctorId) {
-  return safeCall_(function () {
-    var session = requireAuth_(token, 'staff');
-    var lock = LockService.getScriptLock();
-    lock.waitLock(30000);
-    try {
-      var sheet = getSheet_(CONFIG.SHEETS.RECORDS);
-      var row = getRowById_(sheet, CONFIG.HEADERS.Records, rid);
-      if (!row) throw ValidationError_('ไม่พบข้อมูลการรักษา');
-      var obj = Object.assign({}, row);
-      var doctor = null;
-      if (doctorId) {
-        var d = getRows_(getSheet_(CONFIG.SHEETS.DOCTORS)).filter(function (x) { return x.DoctorID === doctorId; })[0];
-        if (!d) throw ValidationError_('ไม่พบข้อมูลแพทย์ที่เลือก');
-        doctor = { id: d.DoctorID, name: d.Name };
-      }
-      applyVisitStatus_(obj, to, todayStr_(), true, doctor);
-      obj.UpdatedAt = nowStr_();
-      updateRowByIndex_(sheet, CONFIG.HEADERS.Records, row._row, obj);
-      if (dateStr_(row.Date) !== dateStr_(obj.Date)) recomputeRecordDoctors_(row, obj);
-      writeAudit_(session, 'STATUS', 'Record', rid, visitStatusOf_(row) + ' → ' + to);
-      bumpDashboardCacheVersion_();
-      return { ok: true, data: mapRecordOut_(obj) };
-    } finally {
-      lock.releaseLock();
+function prepareWithdrawal_(session, payload) {
+  var docId = String(payload.id || '');
+  if (docId && session.level !== 'admin') throw ValidationError_('การแก้ไขใบจัดยาต้องใช้สิทธิ์ผู้ดูแลระบบ');
+  requireFields_(payload, { date: 'วันที่', salesId: 'ชื่อเซลล์' });
+  var docNo = String(payload.docNo || '').trim();
+  if (!docNo) throw ValidationError_('กรุณากรอกเลขที่ใบจัดยา');
+  if (docNo.length > 40) throw ValidationError_('เลขที่ใบจัดยายาวเกินไป');
+  requireDateStr_(payload.date, 'วันที่');
+  var lines = (Array.isArray(payload.lines) ? payload.lines : []).filter(function (l) { return l && l.itemId; });
+  if (!lines.length) throw ValidationError_('กรุณาเลือกยาอย่างน้อย 1 รายการ');
+
+  var sheet = getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS);
+  var all = getRows_(sheet);
+  var mine = docId ? all.filter(function (w) { return wdDocId_(w) === docId; }) : [];
+  if (docId && !mine.length) throw ValidationError_('ไม่พบใบจัดยา (อาจถูกลบไปแล้ว)');
+  if (!payload.allowDuplicate) {
+    var other = all.filter(function (w) { return wdDocId_(w) !== docId && wdDocNo_(w).trim().toLowerCase() === docNo.toLowerCase(); })[0];
+    if (other) return { duplicate: { docNo: wdDocNo_(other), date: dateStr_(other.Date), salesName: other.SalesName || '' } };
+  }
+  var sales = getRows_(getSheet_(CONFIG.SHEETS.SALES)).filter(function (s) { return s.SalesID === payload.salesId; })[0];
+  if (!sales) throw ValidationError_('ไม่พบข้อมูลเซลล์ที่เลือก');
+  var usage = withdrawUsage_(getRows_(getSheet_(CONFIG.SHEETS.RECORDS)));
+  if (mine.length && mine[0].SalesID !== sales.SalesID && mine.some(function (w) { return wdTaken_(w, usage) > 0; })) throw ValidationError_('ใบนี้ถูกเบิกแล้ว เปลี่ยนเซลล์ไม่ได้');
+  var stockById = stockRowsById_();
+  var byId = {}, kept = {}, oldEff = {}, newEff = {}, changed = [], added = [];
+  mine.forEach(function (w) { byId[w.WithdrawID] = w; oldEff[w.ItemID] = round2_((oldEff[w.ItemID] || 0) + (Number(w.Qty) || 0) - (Number(w.ReturnedQty) || 0)); });
+  var batchId = (mine[0] && mine[0].BatchID) || 'WB' + nextSeq_('WITHDRAW_BATCH', 5);
+  var common = { Date: payload.date, DocNo: docNo, BatchID: batchId, SalesID: sales.SalesID, SalesName: sales.Name, Note: payload.note || '', PhotoFileIds: JSON.stringify(cleanPhotoIds_(payload.photoFileIds)) };
+  lines.forEach(function (l, i) {
+    var line = ' (บรรทัดที่ ' + (i + 1) + ')';
+    var item = stockById[l.itemId];
+    if (!item || stockTypeOf_(item) !== 'medicine') throw ValidationError_('กรุณาเลือกยาจากรายการสต๊อกยา' + line);
+    var qty = requireNumber_(l.qty, 'จำนวน' + line, { min: 0 });
+    if (!qty) throw ValidationError_('จำนวนต้องมากกว่า 0' + line);
+    var old = l.id ? byId[l.id] : null, returned = 0;
+    if (l.id && (!old || kept[l.id])) throw ValidationError_('ไม่พบรายการในใบจัดยา (อาจถูกลบไปแล้ว)' + line);
+    if (old) {
+      kept[l.id] = true;
+      returned = Number(old.ReturnedQty) || 0;
+      var gone = round2_(wdTaken_(old, usage) + returned);
+      if (old.ItemID !== item.ItemID && gone > 0) throw ValidationError_(old.ItemName + ' ถูกเบิกแล้วหรือคืนแล้ว เปลี่ยนเป็นยาอื่นไม่ได้' + line);
+      if (qty < gone) throw ValidationError_(old.ItemName + ': จำนวนต้องไม่น้อยกว่าที่เบิกแล้วรวมคืนแล้ว (' + gone + ')' + line);
+      var cost = old.ItemID === item.ItemID ? Number(old.UnitCost) || 0 : stockUnitCost_(item);
+      changed.push(Object.assign({}, old, common, { ItemID: item.ItemID, ItemName: item.Name, Qty: qty, UnitCost: cost, Amount: round2_(qty * cost) }));
+    } else {
+      var c = stockUnitCost_(item), first = mine[0] || {};
+      added.push(Object.assign({}, common, {
+        PatientID: first.PatientID || '', PatientName: first.PatientName || '', Phone: first.Phone || '', ItemID: item.ItemID, ItemName: item.Name,
+        Qty: qty, UnitCost: c, Amount: round2_(qty * c), CreatedBy: session.username, CreatedAt: nowStr_(), RecordID: ''
+      }));
     }
+    newEff[item.ItemID] = round2_((newEff[item.ItemID] || 0) + qty - returned);
   });
+  var removed = mine.filter(function (w) { return !kept[w.WithdrawID]; });
+  removed.forEach(function (w) { if (wdTaken_(w, usage) > 0) throw ValidationError_(w.ItemName + ' ถูกเบิกแล้ว ลบออกจากใบไม่ได้'); });
+
+  if (added.length) {
+    var ids = nextSeqBlock_('WITHDRAW', added.length, 5);
+    added.forEach(function (w, i) { w.WithdrawID = 'WD' + ids[i]; });
+  }
+  return { batchId: batchId, docNo: docNo, rows: changed.concat(added), commit: function () {
+    applyStockEffects_(session, oldEff, newEff, 'ใบจัดยา ' + docNo + ' · ' + sales.Name, 'withdraw');
+    changed.forEach(function (w) { updateRowByIndex_(sheet, CONFIG.HEADERS.MedWithdrawals, w._row, w); });
+    if (added.length) appendRows_(sheet, CONFIG.HEADERS.MedWithdrawals, added); // all the new lines in one write
+    removed.sort(function (a, b) { return b._row - a._row; }).forEach(function (w) { deleteRowByIndex_(sheet, w._row); });
+    writeAudit_(session, docId ? 'UPDATE' : 'CREATE', 'MedWithdrawal', batchId, docNo + ' · ' + sales.Name + ' x' + lines.length);
+    bumpDashboardCacheVersion_();
+  } };
 }
 
 /**
- * The customers waiting to pay right now ({id, queue, patientName}) — polled by every open screen so the board's menu can
- * flag a customer who has just moved from พบแพทย์ to รอชำระเงิน.
+ * Creates a ใบจัดยา, or (admin) rewrites one. payload: {id? (docId to edit), date, docNo, salesId, note, photoFileIds?,
+ * lines: [{id? (existing line), itemId, qty}], allowDuplicate?}. A number another ใบ already has is only warned about:
+ * nothing is saved and the result is {duplicate: {docNo, date, salesName}} until it is sent again with allowDuplicate.
+ * Stock moves by the difference. A line never goes below what was taken or returned from it.
  */
-function getQueueAlerts(token) {
-  return safeCall_(function () {
-    requireAuth_(token, 'staff');
-    var list = [];
-    getColumnRows_(getSheet_(CONFIG.SHEETS.RECORDS), ['Status', 'VisitStatus', 'QueueDoctor', 'PatientName']).forEach(function (r) {
-      if (r.Status === 'cancelled' || visitStatusOf_(r) !== 'waiting_payment') return;
-      list.push({ id: r.RID, queue: Number(r.QueueDoctor) || null, patientName: r.PatientName });
-    });
-    return { ok: true, data: { waitingPayment: list } };
-  });
-}
-
-/**
- * The "ระหว่างดำเนินการ" board for one day (default today): five columns by สถานะการรักษา with counts.
- * จัดยาแล้ว lists everything still waiting for its customer (any date — dispensing is often the day before);
- * the other columns hold that day's queue (รอพบแพทย์ / พบแพทย์ / รอชำระเงิน carried over from earlier days show on today's board, flagged).
- */
-function getQueueBoard(token, date) {
-  return safeCall_(function () {
-    requireAuth_(token, 'staff');
-    var today = todayStr_(), day = date || today;
-    requireDateStr_(day, 'วันที่');
-    var hnById = patientHnById_();
-    var cols = { dispensed: [], waiting_doctor: [], with_doctor: [], waiting_payment: [], completed: [] };
-    getRows_(getSheet_(CONFIG.SHEETS.RECORDS)).forEach(function (r) {
-      if (r.Status === 'cancelled') return;
-      var st = visitStatusOf_(r), d = dateStr_(r.QueueDate || r.Date), carry = false;
-      if (st !== 'dispensed' && d !== day) {
-        if (st !== 'completed' && day === today && d < today) carry = true; else return;
-      }
-      var wd = parseLineItems_(r.WithdrawJSON);
-      var docs = {};
-      recordDoctorShares_(r).forEach(function (x) { if (x.name) docs[x.name] = true; });
-      cols[st].push({
-        id: r.RID, patientId: r.PatientID, patientName: r.PatientName, hn: hnById[r.PatientID] || '', phone: r.Phone,
-        date: dateStr_(r.Date), queueDate: r.QueueDate ? dateStr_(r.QueueDate) : '', carryover: carry,
-        queueDoctor: Number(r.QueueDoctor) || null,
-        visitDoctorId: r.VisitDoctorID || '', visitDoctorName: r.VisitDoctorName || '',
-        salesName: r.SalesName || '', doctors: st === 'dispensed' || st === 'waiting_doctor' ? [] : Object.keys(docs), // no treatment record before พบแพทย์
-        items: wd.slice(0, 3).map(function (l) { return l.name + ' ×' + l.qtyDispensed; }), moreItems: Math.max(0, wd.length - 3),
-        total: st === 'waiting_payment' || st === 'completed' ? recordCollected_(r) : null,
-        paymentMethod: r.PaymentMethod || '', createdAt: String(r.CreatedAt)
-      });
-    });
-    var num = function (v) { return v == null ? 1e9 : v; };
-    cols.dispensed.sort(function (a, b) { return a.date.localeCompare(b.date) || a.createdAt.localeCompare(b.createdAt); });
-    ['waiting_doctor', 'with_doctor'].forEach(function (k) {
-      cols[k].sort(function (a, b) { return a.queueDate.localeCompare(b.queueDate) || num(a.queueDoctor) - num(b.queueDoctor) || a.createdAt.localeCompare(b.createdAt); });
-    });
-    cols.waiting_payment.sort(function (a, b) { return a.queueDate.localeCompare(b.queueDate) || num(a.queueDoctor) - num(b.queueDoctor) || a.createdAt.localeCompare(b.createdAt); });
-    cols.completed.sort(function (a, b) { return num(a.queueDoctor) - num(b.queueDoctor) || a.createdAt.localeCompare(b.createdAt); });
-    return { ok: true, data: { date: day, columns: cols, counts: { dispensed: cols.dispensed.length, waiting_doctor: cols.waiting_doctor.length, with_doctor: cols.with_doctor.length, waiting_payment: cols.waiting_payment.length, completed: cols.completed.length } } };
-  });
-}
-
-/** payload: {date, patientId | patientName, salesId, note, photoFileIds?, lines:[{itemId, qty}]} (no patientId: the typed patientName becomes a new patient "name (รออัพเดท)") — one MedWithdrawals row per line (all sharing a BatchID), each taken out of Stock, plus the บันทึกการรักษา (จัดยาแล้ว) they belong to. Returns {ids, recordId}. */
 function saveMedWithdrawal(token, payload) {
-  return safeCall_(function () {
+  var result = safeCall_(function () {
     var session = requireAuth_(token, 'staff');
     payload = payload || {};
-    requireFields_(payload, { date: 'วันที่', salesId: 'ชื่อเซลล์' });
-    if (!payload.patientId && !String(payload.patientName || '').trim()) throw ValidationError_('กรุณาเลือกคนไข้หรือพิมพ์ชื่อคนไข้');
-    requireDateStr_(payload.date, 'วันที่');
-    var lines = (Array.isArray(payload.lines) ? payload.lines : []).filter(function (l) { return l && l.itemId; });
-    if (!lines.length) throw ValidationError_('กรุณาเลือกยาอย่างน้อย 1 รายการ');
-
     var lock = LockService.getScriptLock();
     lock.waitLock(30000);
     beginWriteScope_();
     try {
       var seen = seenSave_(CONFIG.CACHE.WITHDRAW_KEY_PREFIX, payload.clientKey);
       if (seen) return seen;
-      var patient = payload.patientId ? getRows_(getSheet_(CONFIG.SHEETS.PATIENTS)).filter(function (p) { return p.ID === payload.patientId; })[0] : null;
-      if (payload.patientId && !patient) throw ValidationError_('ไม่พบข้อมูลคนไข้ที่เลือก');
-      var sales = getRows_(getSheet_(CONFIG.SHEETS.SALES)).filter(function (s) { return s.SalesID === payload.salesId; })[0];
-      if (!sales) throw ValidationError_('ไม่พบข้อมูลเซลล์ที่เลือก');
-      var stockById = {};
-      getRows_(getSheet_(CONFIG.SHEETS.STOCK)).forEach(function (r) { stockById[r.ItemID] = r; });
-      var newPatientId = '';
-      if (!patient) { patient = createPendingPatient_(session, payload.patientName); newPatientId = patient.ID; } // name not in the list: opens its history, to fill in later
-      var patientName = patientFullName_(patient);
-      var take = {};
-      var rows = lines.map(function (l, i) {
-        var line = ' (บรรทัดที่ ' + (i + 1) + ')';
-        var item = stockById[l.itemId];
-        if (!item || stockTypeOf_(item) !== 'medicine') throw ValidationError_('กรุณาเลือกยาจากรายการสต๊อกยา' + line);
-        var qty = requireNumber_(l.qty, 'จำนวน' + line, { min: 0 });
-        if (!qty) throw ValidationError_('จำนวนต้องมากกว่า 0' + line);
-        var cost = stockUnitCost_(item);
-        take[item.ItemID] = round2_((take[item.ItemID] || 0) + qty);
-        return {
-          Date: payload.date, PatientID: patient.ID, PatientName: patientName, Phone: patient.Phone,
-          SalesID: sales.SalesID, SalesName: sales.Name, ItemID: item.ItemID, ItemName: item.Name,
-          Qty: qty, UnitCost: cost, Amount: round2_(qty * cost), Note: payload.note || '', CreatedBy: session.username, CreatedAt: nowStr_(),
-          RecordID: '', PhotoFileIds: JSON.stringify(cleanPhotoIds_(payload.photoFileIds))
-        };
-      });
-      applyStockEffects_(session, {}, take, 'จัดยา-เบิกยา · ' + patientName + ' · ' + sales.Name, 'withdraw');
-      var sheet = getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS);
-      var ids = nextSeqBlock_('WITHDRAW', rows.length, 5);
-      var batchId = 'WB' + nextSeq_('WITHDRAW_BATCH', 5); // groups this save's lines
-      // Every save also opens its บันทึกการรักษา (สถานะ จัดยาแล้ว), which the
-      // lines belong to; staff add หัตถการ / รายการอื่นๆ there and finish it.
-      var rid = 'R' + nextSeq_('RECORD', 6);
-      rows.forEach(function (r, i) { r.WithdrawID = 'WD' + ids[i]; r.BatchID = batchId; r.RecordID = rid; });
-      appendRows_(sheet, CONFIG.HEADERS.MedWithdrawals, rows); // all the lines in one write
-      var rec = {
-        RID: rid, Date: payload.date, PatientID: patient.ID, PatientName: patientName, Phone: patient.Phone,
-        SalesID: sales.SalesID, SalesName: sales.Name, Status: 'unpaid', PaymentMethod: '', ReceiptNo: '', Note: '',
-        CreatedBy: session.username, CreatedAt: nowStr_(), UpdatedAt: nowStr_(),
-        SalesCommissionPct: Number(sales.CommissionRate) || 0, SalesShare: 0, VisitStatus: 'dispensed', StockApplied: 'TRUE',
-        WithdrawJSON: JSON.stringify(rows.map(function (r) {
-          return { withdrawId: r.WithdrawID, itemId: r.ItemID, name: r.ItemName, qtyDispensed: r.Qty, qtyUsed: r.Qty, qtyDeposit: 0, expiry: '' };
-        }))
-      };
-      applyDoctorShares_(rec, []); // no doctor yet: หัตถการ lines name theirs
-      appendRow_(getSheet_(CONFIG.SHEETS.RECORDS), CONFIG.HEADERS.Records, rec);
-      writeAudit_(session, 'CREATE', 'MedWithdrawal', rows.map(function (r) { return r.WithdrawID; }).join(','), patientName + ' x' + rows.length + ' → ' + rid);
-      bumpDashboardCacheVersion_();
-      return keepSave_(CONFIG.CACHE.WITHDRAW_KEY_PREFIX, payload.clientKey, { ok: true, data: { ids: rows.map(function (r) { return r.WithdrawID; }), recordId: rid, newPatientId: newPatientId } });
+      var doc = prepareWithdrawal_(session, payload);
+      if (doc.duplicate) return { ok: true, data: { duplicate: doc.duplicate } };
+      doc.commit();
+      return keepSave_(CONFIG.CACHE.WITHDRAW_KEY_PREFIX, payload.clientKey, { ok: true, data: { docId: doc.batchId, docNo: doc.docNo } });
     } finally {
       endWriteScope_();
       lock.releaseLock();
     }
   });
+  return withFresh_(token, result, payload && payload.want);
 }
 
-/**
- * จัดยา then บันทึกการรักษา in one request: the browser holds a จัดยา save for up to a minute (see holdWithdrawal) and,
- * when the record form opened from it is saved, sends both. `record` is the form as saveRecord takes it; its ยาจากใบเบิก
- * lines name the unsent lines as 'pending:<index in withdrawal.lines>'. The withdrawal is saved first (it opens the
- * record); if the record then fails, the withdrawal stays saved and the answer says so (recordError), so the form can be
- * corrected and saved as that record. Returns {withdrawal: {ids, recordId, newPatientId}, record, recordError}.
- */
-function saveWithdrawalAndRecord(token, withdrawal, record) {
-  withdrawal = Object.assign({}, withdrawal || {});
-  record = Object.assign({}, record || {});
-  if (record.patientId) withdrawal.patientId = record.patientId; // the patient picked again on the form wins
-  var w = saveMedWithdrawal(token, withdrawal);
-  if (!w || !w.ok) return w;
-  var d = w.data;
-  record.id = d.recordId;
-  record.patientId = record.patientId || d.newPatientId || withdrawal.patientId;
-  record.withdrawItems = (Array.isArray(record.withdrawItems) ? record.withdrawItems : []).map(function (l) {
-    var m = /^pending:(\d+)$/.exec(String(l && l.withdrawId || ''));
-    return m ? Object.assign({}, l, { withdrawId: d.ids[Number(m[1])] || '' }) : l;
+/** คืนยา (admin): puts part of what is left on a ใบ back into Stock. lines: [{id, qty}]. */
+function returnMedWithdrawal(token, docId, lines) {
+  return safeCall_(function () {
+    var session = requireAuth_(token, 'admin');
+    var want = {};
+    (Array.isArray(lines) ? lines : []).forEach(function (l) {
+      if (!l || !Number(l.qty || 0)) return;
+      want[l.id] = round2_((want[l.id] || 0) + requireNumber_(l.qty, 'จำนวนที่คืน', { min: 0 }));
+    });
+    if (!Object.keys(want).length) throw ValidationError_('กรุณากรอกจำนวนที่คืน');
+    var lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    beginWriteScope_();
+    try {
+      var sheet = getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS);
+      var rows = getRows_(sheet).filter(function (w) { return wdDocId_(w) === docId && want[w.WithdrawID]; });
+      if (rows.length !== Object.keys(want).length) throw ValidationError_('ไม่พบรายการในใบจัดยา (อาจถูกลบไปแล้ว)');
+      var usage = withdrawUsage_(getRows_(getSheet_(CONFIG.SHEETS.RECORDS))), give = {};
+      rows.forEach(function (w) {
+        var qty = want[w.WithdrawID], left = wdRemaining_(w, (usage[w.WithdrawID] || {}).used);
+        if (qty > left) throw ValidationError_(w.ItemName + ' คืนเกินจำนวนคงเหลือ — คงเหลือ ' + Math.max(0, left));
+        give[w.ItemID] = round2_((give[w.ItemID] || 0) + qty);
+      });
+      var docNo = wdDocNo_(rows[0]);
+      applyStockEffects_(session, give, {}, 'คืนยาจากใบจัดยา ' + docNo + ' · ' + rows[0].SalesName, 'withdraw');
+      rows.forEach(function (w) { updateRowByIndex_(sheet, CONFIG.HEADERS.MedWithdrawals, w._row, Object.assign({}, w, { ReturnedQty: round2_((Number(w.ReturnedQty) || 0) + want[w.WithdrawID]) })); });
+      writeAudit_(session, 'RETURN', 'MedWithdrawal', docId, docNo + ' · ' + rows.map(function (w) { return w.ItemName + ' ' + want[w.WithdrawID]; }).join(', '));
+      bumpDashboardCacheVersion_();
+      return { ok: true };
+    } finally {
+      endWriteScope_();
+      lock.releaseLock();
+    }
   });
-  var r = saveRecord(token, record);
-  return { ok: true, data: { withdrawal: d, record: r && r.ok ? r.data : null, recordError: r && !r.ok ? String(r.message || 'บันทึกการรักษาไม่สำเร็จ') : '' } };
 }
 
 /**
@@ -4359,7 +4481,7 @@ function setWithdrawalPhotos(token, ids, fileIds) {
   });
 }
 
-/** True when a Records row has anything on it besides its จัดยา-เบิกยา lines (so it must be kept). */
+/** True when a Records row has anything on it besides its ใบจัดยา lines. */
 function recordHasContent_(r) {
   var some = function (json) { return parseLineItems_(json).length > 0; };
   return some(r.SuppliesJSON) || some(r.ProcedureJSON) || some(r.PromoJSON) || some(r.MedicineJSON) || some(r.OwnMedJSON) ||
@@ -4367,156 +4489,62 @@ function recordHasContent_(r) {
     !!r.OpdImageFileId || !!String(r.Detail || '').trim() || !!String(r.Note || '').trim() || (r.Status && r.Status !== 'unpaid');
 }
 
-/** An older client deletes one line at a time. */
-function deleteMedWithdrawal(token, id) { return deleteMedWithdrawals(token, [id]); }
-
-/**
- * Admin-only; deletes จัดยา-เบิกยา lines (the จัดการ › ลบ menu sends a whole save): their qty goes back into Stock and
- * they come off their บันทึกการรักษา (which goes too if that was all it held). Refused once the record is รอชำระเงิน /
- * เสร็จสิ้น, or if part of a line was put into ยาฝาก. Nothing is written unless every line passes.
- */
-function deleteMedWithdrawals(token, ids) {
+/** Admin: deletes a whole ใบ nothing was taken from; what was not returned yet goes back into Stock. */
+function deleteMedWithdrawal(token, docId) {
   return safeCall_(function () {
     var session = requireAuth_(token, 'admin');
-    var want = {};
-    (Array.isArray(ids) ? ids : []).forEach(function (id) { if (id) want[String(id)] = true; });
-    if (!Object.keys(want).length) throw ValidationError_('ไม่พบรายการ');
     var lock = LockService.getScriptLock();
     lock.waitLock(30000);
+    beginWriteScope_();
     try {
       var sheet = getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS);
-      var rows = getRows_(sheet).filter(function (r) { return want[r.WithdrawID]; });
-      if (!rows.length) throw ValidationError_('ไม่พบรายการ (อาจถูกลบไปแล้ว)');
-      var recSheet = getSheet_(CONFIG.SHEETS.RECORDS), recs = {};
-      if (rows.some(function (r) { return r.RecordID; })) getRows_(recSheet).forEach(function (r) { recs[r.RID] = r; });
-      var recUpdates = {}, give = {};
-      rows.forEach(function (row) {
-        give[row.ItemID] = round2_((give[row.ItemID] || 0) + (Number(row.Qty) || 0));
-        var rec = row.RecordID && (recUpdates[row.RecordID] || recs[row.RecordID]);
-        if (!rec) return;
-        if (visitStatusOf_(rec) === 'waiting_payment' || visitStatusOf_(rec) === 'completed') throw ValidationError_('บันทึกการรักษา ' + rec.RID + ' อยู่ในขั้นรอชำระเงิน/เสร็จสิ้นแล้ว — ลบรายการยาออกจากบันทึกการรักษานั้นก่อน');
-        var items = parseLineItems_(rec.WithdrawJSON);
-        var mine = items.filter(function (l) { return l.withdrawId === row.WithdrawID; })[0];
-        if (mine && Number(mine.qtyDeposit) > 0) throw ValidationError_(row.ItemName + ' มียาฝากในบันทึกการรักษา ' + rec.RID + ' — แก้ที่บันทึกการรักษาก่อน');
-        recUpdates[rec.RID] = Object.assign({}, rec, { WithdrawJSON: JSON.stringify(items.filter(function (l) { return l.withdrawId !== row.WithdrawID; })), UpdatedAt: nowStr_() });
-      });
-      applyStockEffects_(session, give, {}, 'ลบรายการจัดยา-เบิกยา ' + rows.map(function (r) { return r.WithdrawID; }).join(',') + ' · ' + rows[0].PatientName, 'withdraw');
-      // Bottom-up, so the row numbers still to delete stay right.
-      rows.map(function (r) { return r._row; }).sort(function (a, b) { return b - a; }).forEach(function (n) { deleteRowByIndex_(sheet, n); });
-      var recDeletes = [];
-      Object.keys(recUpdates).forEach(function (rid) {
-        var u = recUpdates[rid];
-        if (recordHasContent_(u) || parseLineItems_(u.WithdrawJSON).length) updateRowByIndex_(recSheet, CONFIG.HEADERS.Records, u._row, u);
-        else recDeletes.push(u._row);
-      });
-      recDeletes.sort(function (a, b) { return b - a; }).forEach(function (n) { deleteRowByIndex_(recSheet, n); });
-      if (Object.keys(recUpdates).length) bumpDashboardCacheVersion_();
-      writeAudit_(session, 'DELETE', 'MedWithdrawal', rows.map(function (r) { return r.WithdrawID; }).join(','), rows[0].PatientName + ' ' + rows.map(function (r) { return r.ItemName + ' x' + r.Qty; }).join(', '));
+      var rows = getRows_(sheet).filter(function (w) { return wdDocId_(w) === docId; });
+      if (!rows.length) throw ValidationError_('ไม่พบใบจัดยา (อาจถูกลบไปแล้ว)');
+      var usage = withdrawUsage_(getRows_(getSheet_(CONFIG.SHEETS.RECORDS)));
+      if (rows.some(function (w) { return wdTaken_(w, usage) > 0; })) throw ValidationError_('ใบนี้ถูกเบิกแล้ว ลบไม่ได้ — คืนยาส่วนที่เหลือแทน');
+      var give = {};
+      rows.forEach(function (w) { give[w.ItemID] = round2_((give[w.ItemID] || 0) + (Number(w.Qty) || 0) - (Number(w.ReturnedQty) || 0)); });
+      var docNo = wdDocNo_(rows[0]);
+      applyStockEffects_(session, give, {}, 'ลบใบจัดยา ' + docNo + ' · ' + rows[0].SalesName, 'withdraw');
+      rows.sort(function (a, b) { return b._row - a._row; }).forEach(function (w) { deleteRowByIndex_(sheet, w._row); });
+      writeAudit_(session, 'DELETE', 'MedWithdrawal', docId, docNo + ' · ' + rows[0].SalesName);
+      bumpDashboardCacheVersion_();
       return { ok: true };
     } finally {
+      endWriteScope_();
       lock.releaseLock();
     }
   });
 }
 
 /**
- * แก้ไข from the จัดยา-เบิกยา list (opens the จัดยา form): payload {ids (the save's line ids), date, salesId, note,
- * photoFileIds, lines:[{itemId, qty}]}. The patient stays. A line keeps its WithdrawID (and ราคาทุน) when its ยา is still
- * on the form; lines taken off are deleted, new ones added — Stock moves by the difference only. Its บันทึกการรักษา follows
- * (รายการยาจากใบเบิก, and date / sales while it is still จัดยาแล้ว). Refused once that record is รอชำระเงิน / เสร็จสิ้น or
- * has ยาฝาก from these lines (as ลบ is).
+ * One time (Script Property), on the first load after ใบจัดยา lost its patient: saving a จัดยา used to open an empty
+ * treatment record. Those never written or paid go, so their ยา is left on the ใบ again.
  */
-function updateMedWithdrawal(token, payload) {
-  return safeCall_(function () {
-    var session = requireAuth_(token, 'staff');
-    payload = payload || {};
-    requireFields_(payload, { date: 'วันที่', salesId: 'ชื่อเซลล์' });
-    requireDateStr_(payload.date, 'วันที่');
-    var want = {};
-    (Array.isArray(payload.ids) ? payload.ids : []).forEach(function (id) { if (id) want[String(id)] = true; });
-    if (!Object.keys(want).length) throw ValidationError_('ไม่พบรายการเบิกยา');
-    var lines = (Array.isArray(payload.lines) ? payload.lines : []).filter(function (l) { return l && l.itemId; });
-    if (!lines.length) throw ValidationError_('กรุณาเลือกยาอย่างน้อย 1 รายการ (ถ้าจะยกเลิกทั้งหมด ใช้เมนูลบ)');
-
-    var lock = LockService.getScriptLock();
-    lock.waitLock(30000);
-    try {
-      var sheet = getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS);
-      var old = getRows_(sheet).filter(function (w) { return want[w.WithdrawID]; });
-      if (!old.length) throw ValidationError_('ไม่พบรายการเบิกยา (อาจถูกลบไปแล้ว)');
-      var rid = old[0].RecordID || '';
-      if (old.some(function (w) { return (w.RecordID || '') !== rid; })) throw ValidationError_('รายการเบิกนี้อยู่ในบันทึกการรักษาหลายใบ — แก้รายการยาที่บันทึกการรักษาแทน');
-      var recSheet = getSheet_(CONFIG.SHEETS.RECORDS);
-      var rec = rid ? getRowById_(recSheet, CONFIG.HEADERS.Records, rid) : null;
-      var recItems = rec ? parseLineItems_(rec.WithdrawJSON) : [];
-      if (rec) {
-        var st = visitStatusOf_(rec);
-        if (st === 'waiting_payment' || st === 'completed') throw ValidationError_('บันทึกการรักษา ' + rid + ' อยู่ในขั้นรอชำระเงิน/เสร็จสิ้นแล้ว — แก้รายการยาที่บันทึกการรักษานั้นแทน');
-        if (recItems.some(function (l) { return want[l.withdrawId] && Number(l.qtyDeposit) > 0; })) throw ValidationError_('รายการนี้มียาฝากในบันทึกการรักษา ' + rid + ' — แก้ที่บันทึกการรักษาก่อน');
-      }
-      var sales = getRows_(getSheet_(CONFIG.SHEETS.SALES)).filter(function (s) { return s.SalesID === payload.salesId; })[0];
-      if (!sales) throw ValidationError_('ไม่พบข้อมูลเซลล์ที่เลือก');
-      var stockById = {};
-      getRows_(getSheet_(CONFIG.SHEETS.STOCK)).forEach(function (r) { stockById[r.ItemID] = r; });
-
-      var give = {}, take = {}, pool = old.slice(), now = nowStr_();
-      old.forEach(function (w) { give[w.ItemID] = round2_((give[w.ItemID] || 0) + (Number(w.Qty) || 0)); });
-      var batchId = old[0].BatchID || ('WB' + nextSeq_('WITHDRAW_BATCH', 5));
-      var photos = JSON.stringify(cleanPhotoIds_(payload.photoFileIds));
-      var rows = lines.map(function (l, i) {
-        var line = ' (บรรทัดที่ ' + (i + 1) + ')';
-        var item = stockById[l.itemId];
-        if (!item || stockTypeOf_(item) !== 'medicine') throw ValidationError_('กรุณาเลือกยาจากรายการสต๊อกยา' + line);
-        var qty = requireNumber_(l.qty, 'จำนวน' + line, { min: 0 });
-        if (!qty) throw ValidationError_('จำนวนต้องมากกว่า 0' + line);
-        take[item.ItemID] = round2_((take[item.ItemID] || 0) + qty);
-        var base = null;
-        for (var k = 0; k < pool.length; k++) if (pool[k].ItemID === item.ItemID) { base = pool.splice(k, 1)[0]; break; }
-        var cost = base ? Number(base.UnitCost) || 0 : stockUnitCost_(item); // a kept line keeps the cost it was taken at
-        return Object.assign({}, base || {}, {
-          WithdrawID: base ? base.WithdrawID : '', BatchID: batchId, RecordID: rid,
-          Date: payload.date, PatientID: old[0].PatientID, PatientName: old[0].PatientName, Phone: old[0].Phone,
-          SalesID: sales.SalesID, SalesName: sales.Name, ItemID: item.ItemID, ItemName: item.Name,
-          Qty: qty, UnitCost: cost, Amount: round2_(qty * cost), Note: payload.note || '', PhotoFileIds: photos,
-          CreatedBy: base ? base.CreatedBy : session.username, CreatedAt: base ? base.CreatedAt : now
-        });
-      });
-      applyStockEffects_(session, give, take, 'แก้ไขจัดยา-เบิกยา · ' + old[0].PatientName + ' · ' + sales.Name, 'withdraw');
-      var fresh = rows.filter(function (r) { return !r.WithdrawID; });
-      var newIds = nextSeqBlock_('WITHDRAW', fresh.length, 5);
-      fresh.forEach(function (r, i) { r.WithdrawID = 'WD' + newIds[i]; });
-      rows.filter(function (r) { return r._row; }).forEach(function (r) { updateRowByIndex_(sheet, CONFIG.HEADERS.MedWithdrawals, r._row, r); });
-      pool.map(function (w) { return w._row; }).sort(function (a, b) { return b - a; }).forEach(function (n) { deleteRowByIndex_(sheet, n); });
-      if (fresh.length) appendRows_(sheet, CONFIG.HEADERS.MedWithdrawals, fresh.map(function (r) { var o = Object.assign({}, r); delete o._row; return o; }));
-
-      if (rec) {
-        // รายการยาจากใบเบิก: other saves' lines stay; this save's become the edited lines (used = dispensed, as a new save).
-        var byId = {};
-        recItems.forEach(function (l) { byId[l.withdrawId] = l; });
-        var mineOut = rows.map(function (r) {
-          var was = byId[r.WithdrawID];
-          return was && Number(was.qtyDispensed) === r.Qty ? was : { withdrawId: r.WithdrawID, itemId: r.ItemID, name: r.ItemName, qtyDispensed: r.Qty, qtyUsed: r.Qty, qtyDeposit: 0, expiry: '' };
-        });
-        var others = recItems.filter(function (l) { return !want[l.withdrawId]; });
-        var upd = Object.assign({}, rec, { WithdrawJSON: JSON.stringify(others.concat(mineOut)), UpdatedAt: now });
-        if (visitStatusOf_(rec) === 'dispensed') {
-          if (dateStr_(rec.Date) === dateStr_(old[0].Date)) upd.Date = payload.date;
-          if (rec.SalesID === old[0].SalesID && sales.SalesID !== rec.SalesID) {
-            var pct = Number(sales.CommissionRate) || 0;
-            upd.SalesID = sales.SalesID; upd.SalesName = sales.Name; upd.SalesCommissionPct = pct;
-            upd.SalesShare = round2_(((Number(rec.Amount) || 0) + (isTrue_(rec.UseCanula) ? Number(rec.CanulaAmount) || 0 : 0)) * pct / 100);
-          }
-        }
-        updateRowByIndex_(recSheet, CONFIG.HEADERS.Records, rec._row, upd);
-        if (dateStr_(rec.Date) !== dateStr_(upd.Date)) recomputeRecordDoctors_(rec, upd);
-        bumpDashboardCacheVersion_();
-      }
-      writeAudit_(session, 'UPDATE', 'MedWithdrawal', rows.map(function (r) { return r.WithdrawID; }).join(','), old[0].PatientName + ' ' + rows.map(function (r) { return r.ItemName + ' x' + r.Qty; }).join(', '));
-      return { ok: true, data: { ids: rows.map(function (r) { return r.WithdrawID; }), recordId: rid } };
-    } finally {
-      lock.releaseLock();
+function ensureDispenseFlowMigrated_() {
+  var props = PropertiesService.getScriptProperties();
+  if (props.getProperty(CONFIG.PROPS.DISPENSE_FLOW_MIGRATED)) return;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    if (props.getProperty(CONFIG.PROPS.DISPENSE_FLOW_MIGRATED)) return;
+    var sheet = getSheet_(CONFIG.SHEETS.RECORDS);
+    var gone = getRows_(sheet).filter(isEmptyDispenseRecord_);
+    gone.sort(function (a, b) { return b._row - a._row; }).forEach(function (r) { deleteRowByIndex_(sheet, r._row); });
+    if (gone.length) {
+      writeAudit_(null, 'MIGRATE', 'Record', '', 'ลบบันทึกเปล่าที่เกิดจากการจัดยา ' + gone.length + ' รายการ: ' + gone.map(function (r) { return r.RID; }).join(','));
+      bumpDashboardCacheVersion_();
     }
-  });
+    props.setProperty(CONFIG.PROPS.DISPENSE_FLOW_MIGRATED, nowStr_());
+  } finally {
+    lock.releaseLock();
+  }
+}
+function isEmptyDispenseRecord_(r) {
+  var items = parseLineItems_(r.WithdrawJSON);
+  return items.length > 0 && r.Status !== 'paid' && r.Status !== 'cancelled' && !r.ReceiptNo &&
+    ['', 'scheduled', 'dispensed', 'waiting_doctor', 'with_doctor'].indexOf(String(r.VisitStatus || '')) > -1 &&
+    !recordHasContent_(r) && !items.some(function (l) { return Number(l.qtyDeposit) > 0; });
 }
 
 /* ======================================================================
@@ -4597,15 +4625,23 @@ function salesReportRows_(keep, src) {
       o.saleAmount = o.charged ? o.chargedAmount : o.rateAmount; // คิดค่ายา: the customer's, else the เรทส่งคลีนิค (dashboard / backups use rateAmount = ยอดเรียกเก็บจากเซลล์)
       out.push(o);
     };
+    var records = src ? src.records : getRows_(getSheet_(CONFIG.SHEETS.RECORDS));
+    var usage = withdrawUsage_(records), hnById = src ? {} : patientHnById_();
     (src ? src.withdrawals : getRows_(getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS))).forEach(function (w) {
-      var d = dateStr_(w.Date);
-      if (!keep(d, w.SalesID)) return;
+      var d = dateStr_(w.Date), returned = Number(w.ReturnedQty) || 0, qty = round2_((Number(w.Qty) || 0) - returned);
+      if (!keep(d, w.SalesID) || qty <= 0) return;
       push({
-        date: d, sortKey: String(w.CreatedAt), patientName: w.PatientName, salesId: w.SalesID, salesName: w.SalesName || '', itemId: w.ItemID, itemName: w.ItemName,
-        qty: Number(w.Qty) || 0, unitCost: snapUnitCost_(w.UnitCost, stockById[w.ItemID]), remark: ''
+        // a ใบ line: billed whole (less คืนยา) on the ใบ's date. uses = which records took how much (patient, HN, record no., date);
+        // archived = taken by records since moved to a backup; left = still on the ใบ. A ใบ from before typed numbers has only a patient's name.
+        date: d, sortKey: String(w.CreatedAt), docId: wdDocId_(w), docNo: wdDocNo_(w), lineId: w.WithdrawID,
+        patientName: w.DocNo ? '' : (w.PatientName || ''), patientId: w.DocNo ? '' : (w.PatientID || ''),
+        salesId: w.SalesID, salesName: w.SalesName || '', itemId: w.ItemID, itemName: w.ItemName,
+        qty: qty, unitCost: snapUnitCost_(w.UnitCost, stockById[w.ItemID]), remark: returned ? 'คืนยา ' + returned : '',
+        uses: wdUsesOut_(usage, w.WithdrawID, hnById), archived: Number(w.ArchivedUsedQty) || 0,
+        left: Math.max(0, wdRemaining_(w, (usage[w.WithdrawID] || {}).used))
       });
     });
-    (src ? src.records : getRows_(getSheet_(CONFIG.SHEETS.RECORDS))).forEach(function (r) {
+    records.forEach(function (r) {
       var d = dateStr_(r.Date);
       if (r.Status === 'cancelled' || !isTrue_(r.UseMedicine) || !keep(d, r.SalesID)) return;
       parseLineItems_(r.MedicineJSON).forEach(function (l) {
@@ -4613,13 +4649,14 @@ function salesReportRows_(keep, src) {
         var s = stockById[l.itemId] || {};
         var chg = isChargedMedLine_(l), lp = chg ? linePack_(l, s) : null, cp = chg ? Number(l.unitPrice) || 0 : 0;
         push({
-          date: d, sortKey: String(r.CreatedAt), patientName: r.PatientName, salesId: r.SalesID || '', salesName: r.SalesName || '', itemId: l.itemId, itemName: l.name,
+          date: d, sortKey: String(r.CreatedAt), docId: '', docNo: '', rid: r.RID, patientName: r.PatientName, patientId: r.PatientID || '', hn: hnById[r.PatientID] || '',
+          salesId: r.SalesID || '', salesName: r.SalesName || '', itemId: l.itemId, itemName: l.name,
           qty: Number(l.qtyDispensed) || 0, unitCost: l.unitCost != null ? snapUnitCost_(l.unitCost, s) : stockUnitCost_(s),
           charged: chg, chargedAmount: chg ? Number(l.amount) || 0 : 0,
           // เก็บลูกค้า/หน่วย as typed on the record: per pack (the line's own pack) + per small unit (blank = pack price ÷ size)
           customerPackSize: chg ? lp.size : 1, customerPackUnit: chg ? lp.unit : '', customerPrice: cp,
           customerSmall: chg && lp.size > 1 ? round2_(l.smallPrice === '' || l.smallPrice == null ? cp / lp.size : Number(l.smallPrice) || 0) : cp,
-          remark: (isChargedMedLine_(l) ? 'ซื้อเพิ่มหน้าคลีนิค (คิดค่ายา)' : 'ซื้อเพิ่มหน้าคลีนิค (ไม่คิดค่ายา)') + ' · บันทึกการรักษา ' + r.RID
+          remark: isChargedMedLine_(l) ? 'ซื้อเพิ่มหน้าคลีนิค (คิดค่ายา)' : 'ซื้อเพิ่มหน้าคลีนิค (ไม่คิดค่ายา)'
         });
       });
     });
@@ -4899,8 +4936,7 @@ function listPurchaseChecks(token, opts) {
     requireAuth_(token, 'staff');
     opts = opts || {};
     var status = opts.status === 'received' ? 'received' : 'pending';
-    var allOrders = getRows_(getSheet_(CONFIG.SHEETS.ORDERS));
-    var rows = allOrders.filter(function (o) { return orderStatusOf_(o) === status; });
+    var rows = getRows_(getSheet_(CONFIG.SHEETS.ORDERS)).filter(function (o) { return orderStatusOf_(o) === status; });
     var lineRows = getRows_(getSheet_(CONFIG.SHEETS.ORDER_LINES)), byPo = {};
     lineRows.forEach(function (l) { (byPo[l.PoID] = byPo[l.PoID] || []).push(l); });
     var q = String(opts.q || '').trim().toLowerCase();
@@ -4914,7 +4950,7 @@ function listPurchaseChecks(token, opts) {
         : String(b.ReceivedAt || b.CreatedAt).localeCompare(String(a.ReceivedAt || a.CreatedAt));
     });
     var counts = { pending: 0 };
-    allOrders.forEach(function (o) { if (orderStatusOf_(o) === 'pending') counts.pending++; });
+    getRows_(getSheet_(CONFIG.SHEETS.ORDERS)).forEach(function (o) { if (orderStatusOf_(o) === 'pending') counts.pending++; });
     var page = paginate_(rows, opts.page, opts.pageSize);
     var stockById = {};
     getRows_(getSheet_(CONFIG.SHEETS.STOCK)).forEach(function (st) { stockById[st.ItemID] = st; });
@@ -5013,7 +5049,6 @@ function deleteOrder(token, id) {
    records exist, so the three always sum to total revenue.
    ====================================================================== */
 
-
 // Round 19 item 4: see the CONFIG.CACHE.DASH_* comment above — a simple
 // incrementing counter, read/bumped through CacheService like every other
 // cache key in this file (no PropertiesService needed; if the version key
@@ -5030,18 +5065,20 @@ function bumpDashboardCacheVersion_() {
 }
 
 /**
- * Everything the dashboard shows, as totals per day; the browser adds up whatever range is picked (dashCompute in
- * index.html), so changing the range asks the server nothing. One entry per date that has anything: {d, cr (collected from
- * customers, paid records), proc, promo, canula, drug, si (collected from the sales people: รายงานรายเซลล์), ds / ss
- * (ส่วนแบ่งแพทย์ / เซลล์), ord (received purchase orders), cases (paid records), pat: [PatientID], exp / doc / sal / prm /
- * pay: {name: amount}}; zero numbers are left out. Days moved to a backup file (see backupData) come from DailySummary.
+ * Everything the dashboard shows, as totals per day; the browser adds up whatever range is picked (dashCompute in index.html),
+ * so changing the range asks the server nothing. Same formulas as the server calculation it replaces: รายได้ = collected from
+ * customers (paid records, recordCollected_) + collected from the sales people (salesReportRows_ rateAmount: ใบจัดยา less คืนยา,
+ * on the ใบ's date, plus ยาเบิกเพิ่ม on records); รายจ่าย = ค่าใช้จ่าย + จัดซื้อ (received only) + ส่วนแบ่งแพทย์ + ส่วนแบ่งเซลล์.
+ * One entry per date that has anything: {d, cr, proc, promo, canula, drug, si, ds, ss, ord, cases (paid records), pat: [PatientID],
+ * exp / doc / sal / prm / pay: {name: amount}}; zero numbers are left out. Days moved to a backup file come from DailySummary
+ * (a backed-up day's เคส = its patients).
  */
 function dashDays_() {
   var days = {};
   var day = function (d) { return days[d] || (days[d] = { d: d }); };
   var add = function (d, field, amount) { if (d && amount) { var o = day(d); o[field] = (o[field] || 0) + amount; } };
   var addKey = function (d, field, key, amount) { if (!d) return; var o = day(d), m = o[field] || (o[field] = {}); m[key] = (m[key] || 0) + amount; };
-  var patient = function (d, id) { if (!d) return; var o = day(d), a = o.pat || (o.pat = []); if (a.indexOf(id) < 0) a.push(id); };
+  var patient = function (d, id) { if (!d) return; var o = day(d), list = o.pat || (o.pat = []); if (list.indexOf(id) < 0) list.push(id); };
 
   var allRecords = getRows_(getSheet_(CONFIG.SHEETS.RECORDS));
   allRecords.forEach(function (r) {
@@ -5059,7 +5096,7 @@ function dashDays_() {
     recordDoctorShares_(r).forEach(function (x) { addKey(d, 'doc', x.name, Number(x.share) || 0); });
     if (r.SalesID) addKey(d, 'sal', r.SalesName, Number(r.SalesShare) || 0);
     parseLineItems_(r.PromoJSON).forEach(function (p) { addKey(d, 'prm', p.name || 'ไม่ระบุ', Number(p.amount) || 0); });
-    var parts = recordPayments_(r, collected); // a split bill counts each part
+    var parts = recordPayments_(r, collected); // a split bill counts each part; no method: ไม่ระบุ
     if (!parts.length) parts = [{ method: 'ไม่ระบุ', amount: collected }];
     parts.forEach(function (p) { if (p.amount > 0) addKey(d, 'pay', p.method, p.amount); });
   });
@@ -5069,20 +5106,21 @@ function dashDays_() {
   getRows_(getSheet_(CONFIG.SHEETS.EXPENSES)).forEach(function (r) { addKey(dateStr_(r.Date), 'exp', r.Category, Number(r.Amount) || 0); });
   getRows_(getSheet_(CONFIG.SHEETS.ORDERS)).forEach(function (r) { if (orderStatusOf_(r) === 'received') add(dateStr_(r.Date), 'ord', Number(r.TotalAmount) || 0); }); // a PO waiting to be checked is not spent yet
 
-  var archived = { customerRevenue: 'cr', proc: 'proc', promo: 'promo', canula: 'canula', drug: 'drug', salesIncome: 'si', doctorShareTotal: 'ds', salesShareTotal: 'ss', orders: 'ord' };
-  var archivedKeys = { doctorShare: 'doc', salesShare: 'sal', promoLine: 'prm', expense: 'exp' };
+  var total = { customerRevenue: 'cr', proc: 'proc', promo: 'promo', canula: 'canula', drug: 'drug', salesIncome: 'si', doctorShareTotal: 'ds', salesShareTotal: 'ss', orders: 'ord' };
+  var byName = { doctorShare: 'doc', salesShare: 'sal', promoLine: 'prm', expense: 'exp' };
   getRows_(getSheet_(CONFIG.SHEETS.DAILY_SUMMARY)).forEach(function (r) {
     var d = dateStr_(r.Date), amt = Number(r.Amount) || 0, key = String(r.Key || '');
-    if (archived[r.Metric]) add(d, archived[r.Metric], amt);
-    else if (archivedKeys[r.Metric]) addKey(d, archivedKeys[r.Metric], key, amt);
-    else if (r.Metric === 'patient') { patient(d, key); add(d, 'cases', 1); } // a backed-up day's เคส = its patients
+    if (total[r.Metric]) add(d, total[r.Metric], amt);
+    else if (byName[r.Metric]) addKey(d, byName[r.Metric], key, amt);
+    else if (r.Metric === 'patient') { patient(d, key); add(d, 'cases', 1); }
   });
   return Object.keys(days).sort().map(function (d) { return days[d]; });
 }
 
+/** The dashboard's per-day totals (dashDays_), cached until a save bumps the dashboard version. Admin only (profit, shares). */
 function getDashboardDays(token) {
   return safeCall_(function () {
-    requireAuth_(token, 'admin'); // the screen is admin-only (profit, shares)
+    requireAuth_(token, 'admin');
     var key = CONFIG.CACHE.DASH_KEY_PREFIX + dashboardCacheVersion_();
     var days = cacheGetChunked_(key);
     if (!days) {
@@ -5227,11 +5265,8 @@ function getPhotoUrl(token, fileId) {
 }
 
 /**
- * The login screen's custom image, asked by the login screen itself — no session token (the visitor is not logged in yet;
- * the image used to be inlined in every page). knownId: the Drive file the browser already keeps (localStorage); when it is
- * still the one, only {id} comes back. The file id and the image (base64 data: URI, for the same reason as getPhotoUrl above)
- * are kept in CacheService, so most calls touch neither the sheet nor Drive; setClinicImage_/removeClinicImage_ drop the id.
- * A failure is ok:false — the browser then keeps what it has.
+ * The login screen's picture, asked for after the page is up (public: shown before anyone logs in). It is not inlined by
+ * doGet, so the page does not wait for Drive. The browser keeps it and sends the id it has; the same id gets no picture back.
  */
 var LOGIN_IMG_ID_KEY_ = 'LOGIN_IMG_ID';
 function getLoginImage(knownId) {
@@ -5246,16 +5281,15 @@ function getLoginImage(knownId) {
     if (!id || id === knownId) return { ok: true, data: { id: id } };
     var parts = cacheGetChunked_('LOGIN_IMG_' + id), url = parts ? parts.join('') : '';
     if (!url) {
+      // Base64 for the same reason as getPhotoUrl(): no dependence on Drive link sharing.
       var blob = DriveApp.getFileById(id).getBlob();
       url = 'data:' + blob.getContentType() + ';base64,' + Utilities.base64Encode(blob.getBytes());
       var pieces = [];
-      for (var i = 0; i < url.length; i += 60000) pieces.push(url.slice(i, i + 60000)); // one piece per cache value (100KB cap)
+      for (var i = 0; i < url.length; i += 60000) pieces.push(url.slice(i, i + 60000));
       cachePutChunked_('LOGIN_IMG_' + id, pieces, CONFIG.CACHE.LITE_TTL);
     }
     return { ok: true, data: { id: id, url: url } };
-  } catch (e) {
-    return { ok: false, message: String(e && e.message || e) };
-  }
+  } catch (e) { return { ok: false, message: String(e && e.message || e) }; }
 }
 
 /**
@@ -5283,7 +5317,7 @@ function setClinicImage_(token, key, fileId) {
   var blob = DriveApp.getFileById(fileId).getBlob();
   writeAudit_(session, 'UPDATE', 'ClinicSettings', key, fileId);
   invalidateMasterCache_();
-  CacheService.getScriptCache().remove(LOGIN_IMG_ID_KEY_); // getLoginImage reads the new file id
+  CacheService.getScriptCache().remove(LOGIN_IMG_ID_KEY_);
   return 'data:' + blob.getContentType() + ';base64,' + Utilities.base64Encode(blob.getBytes());
 }
 /** Admin-only: removes an image stored as a ClinicSettings key/value pair. */
@@ -5765,9 +5799,17 @@ function oldDataPlan_(cutoff) {
   var rids = {}, goneRid = {};
   rows.Records.forEach(function (r) { rids[r.RID] = true; });
   split('Records', function (r) { var o = old(r); if (o) goneRid[r.RID] = true; return o; });
-  // a line / lot follows its record; one without a record (or whose record is gone already) goes when it is old enough
+  // a lot follows its record; one without a record (or whose record is gone already) goes when it is old enough
   var byRecord = function (col) { return function (x) { if (x.RecordID && rids[x.RecordID]) return !!goneRid[x.RecordID]; return old(x, col); }; };
-  split('MedWithdrawals', byRecord('Date'));
+  // a ใบจัดยา goes whole when it is old and no record that stays took from it
+  var usage = withdrawUsage_(rows.Records), stays = {};
+  rows.MedWithdrawals.forEach(function (w) {
+    if (!old(w) || ((usage[w.WithdrawID] || {}).records || []).some(function (r) { return !goneRid[r.RID]; })) stays[wdDocId_(w)] = true;
+  });
+  split('MedWithdrawals', function (w) { return !stays[wdDocId_(w)]; });
+  var carried = carryWithdrawUsage_(plan.keep.MedWithdrawals, plan.del.Records);
+  plan.keep.MedWithdrawals = carried.rows;
+  plan.dirty = { MedWithdrawals: carried.changed };
   split('MedDeposits', byRecord('Date'));
   // each item's latest StockLog entry stays: it is the item's balance
   var latest = {};
@@ -5815,7 +5857,7 @@ function deleteOldData(token, payload) {
       if (!total) throw ValidationError_('ไม่มีข้อมูลที่สร้างก่อนวันที่ ' + cutoff + ' ให้ลบ');
       // each sheet is rewritten with only the rows that stay (counters are untouched, so ids are never reused)
       OLD_DATA_SHEETS_.forEach(function (b) {
-        if (!plan.del[b[0]].length) return;
+        if (!plan.del[b[0]].length && !plan.dirty[b[0]]) return;
         var headers = CONFIG.HEADERS[b[0]], sh = getSheet_(CONFIG.SHEETS[b[1]]);
         var keep = backupValues_(b[0], headers, plan.keep[b[0]]);
         var last = sh.getLastRow();
@@ -5986,12 +6028,10 @@ function seedDemoData(token) {
         pl.forEach(function (row) { appendRow_(lineSheet, CONFIG.HEADERS.OrderLines, row); });
       });
 
-      // Treatment records — 16 days (oldest first), 1-4 records a day. Most start
-      // as a จัดยา-เบิกยา (the withdrawal, then หัตถการ / โปร / อื่นๆ added to its
-      // record), some also have ยาเบิกเพิ่ม, a few visits pay two doctors. Every visit
-      // before today is finished and paid (a few cancelled); today's two first visits are
-      // treated but not yet paid (รอชำระเงิน). The status pass below gives each its
-      // queue number and doctor, and spreads the จัดยา-เบิกยา-only records over the steps.
+      // Treatment records — 16 days (oldest first), 1-4 records a day. Most take their
+      // ยา from a ใบจัดยา (then หัตถการ / โปร / อื่นๆ are added), some also have
+      // ยาเบิกเพิ่ม, a few visits pay two doctors. Every visit before today is paid
+      // (a few cancelled); today's two first visits are still รอชำระ.
       var recSheet = getSheet_(CONFIG.SHEETS.RECORDS), wdSheet = getSheet_(CONFIG.SHEETS.MED_WITHDRAWALS);
       var payMethods = ['เงินสด', 'บัตรเครดิต', 'โอนเงิน'];
       var perDay = [3, 1, 2, 4, 1, 2, 3, 1, 4, 2, 1, 3, 2, 4, 1, 3];
@@ -6000,15 +6040,15 @@ function seedDemoData(token) {
       var expiryAfter = function (days) { return Utilities.formatDate(new Date(today.getFullYear(), today.getMonth(), today.getDate() + days), tz, 'yyyy-MM-dd'); };
       // ยาฝาก lots expire at different times so the รายการยาฝาก filters have something to show: the second lot already has, the third is about to.
       var lotExpiry = function () { var n = lots.length; return n === 1 ? expiryAfter(-10) : (n === 2 ? expiryAfter(12) : expiryAfter(90 + n * 30)); };
-      var addWithdrawal = function (date, patient, salesP, m, q, rid, batch) {
-        var wid = 'WD' + nextSeq_('WITHDRAW', 5);
+      // One line of a ใบจัดยา (no patient yet); lines sharing a batch are one ใบ.
+      var addWithdrawal = function (date, salesP, m, q, batch) {
+        var wid = 'WD' + nextSeq_('WITHDRAW', 5), docNo = 'JY' + date.replace(/-/g, '').slice(2) + '-' + batch.slice(-3);
         appendRow_(wdSheet, CONFIG.HEADERS.MedWithdrawals, {
-          WithdrawID: wid, Date: date, PatientID: patient.id, PatientName: patient.name, Phone: patient.phone,
+          WithdrawID: wid, Date: date, PatientID: '', PatientName: '', Phone: '',
           SalesID: salesP.id, SalesName: salesP.name, ItemID: m.id, ItemName: m.name, Qty: q, UnitCost: m.cost, Amount: q * m.cost,
-          Note: '', CreatedBy: actor, CreatedAt: nowStr_(), BatchID: batch,
-          RecordID: rid
+          Note: '', CreatedBy: actor, CreatedAt: nowStr_(), BatchID: batch, DocNo: docNo
         });
-        move(date, m, 'withdraw', 0, q, 'จัดยา-เบิกยา · ' + patient.name + ' · ' + salesP.name);
+        move(date, m, 'withdraw', 0, q, 'ใบจัดยา ' + docNo + ' · ' + salesP.name);
         return wid;
       };
       perDay.forEach(function (count, k) {
@@ -6018,7 +6058,6 @@ function seedDemoData(token) {
           var fromWd = i % 3 !== 1; // started as a จัดยา-เบิกยา, which always has a sales person
           var salesP = (fromWd || i % 4 !== 0) ? sales[k % sales.length] : null; // one sales person per day, so a day can have several customers for them
           var cat = cats.treatment[i % cats.treatment.length];
-          var draft = false;
           var status = k === perDay.length - 1 ? (j < 2 ? 'unpaid' : 'paid') : (i % 19 === 7 ? 'cancelled' : 'paid');
           var useCanula = i % 4 === 0, canulaAmount = useCanula ? 500 : 0;
           var canulaLines = useCanula ? [{ name: 'Canula 25G ยาว 50 mm', qty: 1, unitPrice: 300, amount: 300, doctorId: doctor.id }, { name: 'Canula 22G', qty: 2, unitPrice: 100, amount: 200, doctorId: doctor.id }] : [];
@@ -6046,7 +6085,7 @@ function seedDemoData(token) {
                 expiry = lotExpiry();
                 lots.push({ id: 'DP' + nextSeq_('DEPOSIT', 5), date: date, patient: patient, itemId: w[0].id, name: w[0].name, expiry: expiry, qtyDeposited: dep, qty: dep, recordId: rid });
               }
-              var wid = addWithdrawal(date, patient, salesP, w[0], w[1], rid, batch);
+              var wid = addWithdrawal(date, salesP, w[0], w[1], batch);
               wdItems.push({ withdrawId: wid, itemId: w[0].id, name: w[0].name, qtyDispensed: w[1], qtyUsed: w[2], qtyDeposit: dep, expiry: expiry });
             });
           }
@@ -6089,7 +6128,7 @@ function seedDemoData(token) {
             UseCanula: useCanula ? 'TRUE' : 'FALSE', CanulaAmount: canulaAmount, CanulaJSON: JSON.stringify(canulaLines), Amount: amount, Status: status, ReceiptNo: '', Note: '',
             CreatedBy: actor, CreatedAt: nowStr_(), UpdatedAt: nowStr_(), OtherAmount: otherAmount,
             SalesCommissionPct: salesPct, SalesShare: round2_((amount + canulaAmount) * salesPct / 100),
-            VisitStatus: draft ? 'dispensed' : 'completed',
+            VisitStatus: status === 'paid' ? 'completed' : 'waiting_payment',
             UsePromo: promo ? 'TRUE' : 'FALSE', PromoJSON: JSON.stringify(promoLine ? [promoLine] : []), PromoAmount: promoAmount,
             UseMedicine: medLines.length ? 'TRUE' : 'FALSE', MedicineJSON: JSON.stringify(medLines), MedicineAmount: medicineAmount,
             UseOralMed: oralLines.length ? 'TRUE' : 'FALSE', OralMedJSON: JSON.stringify(oralLines), OralMedAmount: oralAmount,
@@ -6116,37 +6155,39 @@ function seedDemoData(token) {
       });
       Object.keys(groups).forEach(function (key) { recomputeDoctorDayShares_(groups[key].doctorId, groups[key].date); });
 
-      // The latest จัดยา-เบิกยา (yesterday = dispensed in advance, and today): each opened its record, with no
-      // หัตถการ yet. Yesterday has two customers for the same sales person so รายงานรายเซลล์ shows a stacked day.
-      // The status pass below keeps the first two at จัดยาแล้ว, and moves the rest to รอพบแพทย์ / พบแพทย์.
-      // The first one was typed in at the counter (name not in the list): its patient is "ชื่อ (รออัพเดท)" until the history is filled in.
-      var pendingId = 'P' + nextSeq_('PATIENT', 5);
-      var pendingPatient = { id: pendingId, hn: '', name: 'คุณสมศรี ' + PENDING_NAME_TAG_, phone: '' };
-      appendRow_(getSheet_(CONFIG.SHEETS.PATIENTS), CONFIG.HEADERS.Patients, {
-        ID: pendingId, HN: '', FirstName: pendingPatient.name, LastName: '', Phone: '', DOB: '', Gender: '', Email: '', PhotoFileId: '',
-        JoinedDate: dayStr(1), CreatedAt: nowStr_(), UpdatedAt: nowStr_(), Nickname: ''
+      // ใบจัดยา with ยา still left on them (yesterday = จัดล่วงหน้า, and today); [days ago, sales, [[med, qty]]].
+      var openLines = [];
+      [[1, 0, [[0, 6], [2, 5]]], [1, 1, [[1, 4]]], [0, 0, [[3, 3], [4, 4]]], [0, 1, [[0, 2], [1, 3]]]].forEach(function (w) {
+        var date = dayStr(w[0]), salesP = sales[w[1] % sales.length], batch = 'WB' + nextSeq_('WITHDRAW_BATCH', 5);
+        openLines.push(w[2].map(function (pair) {
+          var m = meds[pair[0]];
+          return { withdrawId: addWithdrawal(date, salesP, m, pair[1], batch), med: m, salesP: salesP };
+        }));
       });
-      [[1, 0, 0, [[0, 2], [2, 3]]], [1, 0, 5, [[2, 5], [3, 1]]], [1, 1, 3, [[1, 1]]], [0, 0, 7, [[4, 2]]], [0, 1, 2, [[0, 1]]], [0, 1, 6, [[3, 2]]]].forEach(function (w, wi) {
-        var date = dayStr(w[0]), salesP = sales[w[1]], patient = wi === 0 ? pendingPatient : patients[w[2]];
-        var rid = 'R' + nextSeq_('RECORD', 6), batch = 'WB' + nextSeq_('WITHDRAW_BATCH', 5);
-        var items = w[3].map(function (pair) {
-          var m = meds[pair[0]], q = pair[1];
-          return { withdrawId: addWithdrawal(date, patient, salesP, m, q, rid, batch), itemId: m.id, name: m.name, qtyDispensed: q, qtyUsed: q, qtyDeposit: 0, expiry: '' };
+      // A customer typed in at the counter (name not in the list): "ชื่อ (รออัพเดท)" until the history is filled in.
+      // Today's record takes 2 of the first ใบ and is still รอชำระ.
+      (function () {
+        var date = dayStr(0), pid = 'P' + nextSeq_('PATIENT', 5), name = 'คุณสมศรี ' + PENDING_NAME_TAG_;
+        appendRow_(getSheet_(CONFIG.SHEETS.PATIENTS), CONFIG.HEADERS.Patients, {
+          ID: pid, HN: '', FirstName: name, LastName: '', Phone: '', DOB: '', Gender: '', Email: '', PhotoFileId: '',
+          JoinedDate: date, CreatedAt: nowStr_(), UpdatedAt: nowStr_(), Nickname: ''
         });
+        var line = openLines[0][0];
         var rec = {
-          RID: rid, Date: date, PatientID: patient.id, PatientName: patient.name, Phone: patient.phone,
-          SalesID: salesP.id, SalesName: salesP.name, Status: 'unpaid', PaymentMethod: '', ReceiptNo: '', Note: '',
+          RID: 'R' + nextSeq_('RECORD', 6), Date: date, PatientID: pid, PatientName: name, Phone: '',
+          SalesID: line.salesP.id, SalesName: line.salesP.name, Status: 'unpaid', PaymentMethod: '', ReceiptNo: '', Note: '',
           CreatedBy: actor, CreatedAt: nowStr_(), UpdatedAt: nowStr_(),
-          SalesCommissionPct: salesP.commissionRate, SalesShare: 0, VisitStatus: 'dispensed', StockApplied: 'TRUE', WithdrawJSON: JSON.stringify(items)
+          SalesCommissionPct: line.salesP.commissionRate, SalesShare: 0, VisitStatus: 'waiting_payment', StockApplied: 'TRUE',
+          WithdrawJSON: JSON.stringify([{ withdrawId: line.withdrawId, itemId: line.med.id, name: line.med.name, qtyDispensed: 2, qtyUsed: 2, qtyDeposit: 0, expiry: '' }])
         };
         applyDoctorShares_(rec, []);
         appendRow_(recSheet, CONFIG.HEADERS.Records, rec);
         i++;
-      });
+      })();
 
-      // ตัวอย่างครบวงจร: ลูกค้า 1 ราย 1 วัน (วันนี้) — ประวัติคนไข้ (HN) > จัดยา-เบิกยา (โบท็อกซ์ 3 ใช้ 1 ฝาก 2 + วิตามินซี 2)
-      // > บันทึกการรักษา (เวชภัณฑ์ · หัตถการ 2 รายการต่างแพทย์ · ยาจากใบเบิก + ยาเบิกเพิ่ม · โปร / Canula / อื่นๆ)
-      // > เสร็จสิ้น > ชำระเงินสด + ออกใบเสร็จ. Shows in every list, the day summary and both reports.
+      // ตัวอย่างครบวงจร: ลูกค้า 1 ราย 1 วัน (วันนี้) — ประวัติคนไข้ (HN) > ใบจัดยา (โบท็อกซ์ 10 + วิตามินซี 2)
+      // > บันทึกการรักษา (เวชภัณฑ์ · หัตถการ 2 รายการต่างแพทย์ · เบิกจากใบ: โบท็อกซ์ 3 ใช้ 1 ฝาก 2 + วิตามินซี 2 · ยาเบิกเพิ่ม · โปร / Canula / อื่นๆ)
+      // > ชำระเงินสด + ออกใบเสร็จ = เสร็จสิ้น (โบท็อกซ์คงเหลือในใบ 7). Shows in every list, the day summary and both reports.
       (function () {
         var date = dayStr(0), salesP = sales[0], dA = doctors[0], dB = doctors[1];
         var pid = 'P' + nextSeq_('PATIENT', 5), hn = 'HN' + String(1001 + patients.length);
@@ -6157,12 +6198,12 @@ function seedDemoData(token) {
         });
         patients.push(patient);
         var rid = 'R' + nextSeq_('RECORD', 6), batch = 'WB' + nextSeq_('WITHDRAW_BATCH', 5), label = 'บันทึกการรักษา ' + rid + ' · ' + patient.name;
-        // จัดยา-เบิกยา → ยาจากใบเบิก (ฝาก 2 ขวดไว้ใช้ครั้งหน้า)
+        // ใบจัดยา → ยาจากใบเบิก (ฝาก 2 ขวดไว้ใช้ครั้งหน้า)
         var botox = meds[0], vitC = meds[2], cream = meds[3], lotExp = expiryAfter(180);
         lots.push({ id: 'DP' + nextSeq_('DEPOSIT', 5), date: date, patient: patient, itemId: botox.id, name: botox.name, expiry: lotExp, qtyDeposited: 2, qty: 2, recordId: rid });
         var wdItems = [
-          { withdrawId: addWithdrawal(date, patient, salesP, botox, 3, rid, batch), itemId: botox.id, name: botox.name, qtyDispensed: 3, qtyUsed: 1, qtyDeposit: 2, expiry: lotExp },
-          { withdrawId: addWithdrawal(date, patient, salesP, vitC, 2, rid, batch), itemId: vitC.id, name: vitC.name, qtyDispensed: 2, qtyUsed: 2, qtyDeposit: 0, expiry: '' }
+          { withdrawId: addWithdrawal(date, salesP, botox, 10, batch), itemId: botox.id, name: botox.name, qtyDispensed: 3, qtyUsed: 1, qtyDeposit: 2, expiry: lotExp },
+          { withdrawId: addWithdrawal(date, salesP, vitC, 2, batch), itemId: vitC.id, name: vitC.name, qtyDispensed: 2, qtyUsed: 2, qtyDeposit: 0, expiry: '' }
         ];
         // บันทึกการรักษา
         var procLines = [{ proc: procs[0], doctor: dA, amount: procs[0].price }, { proc: procs[1], doctor: dB, amount: procs[1].price }];
@@ -6237,11 +6278,11 @@ function seedDemoData(token) {
         };
         var procLine = function (p, detail) { return { procId: p.id, name: p.name, price: p.price, amount: p.price, doctorId: dA.id, detail: detail }; };
 
-        // ครั้งแรก: จัดยา-เบิกยา โบท็อกซ์ 3 ใช้ 1 ฝาก 2
+        // ครั้งแรก: เบิกจากใบ โบท็อกซ์ 3 ใช้ 1 ฝาก 2
         var d1 = dayStr(30), rid1 = 'R' + nextSeq_('RECORD', 6), batch1 = 'WB' + nextSeq_('WITHDRAW_BATCH', 5), lotExp = expiryAfter(150);
         var lot = { id: 'DP' + nextSeq_('DEPOSIT', 5), date: d1, patient: patient, itemId: botox.id, name: botox.name, expiry: lotExp, qtyDeposited: 2, qty: 2, recordId: rid1 };
         lots.push(lot);
-        var wd1 = [{ withdrawId: addWithdrawal(d1, patient, salesP, botox, 3, rid1, batch1), itemId: botox.id, name: botox.name, qtyDispensed: 3, qtyUsed: 1, qtyDeposit: 2, expiry: lotExp }];
+        var wd1 = [{ withdrawId: addWithdrawal(d1, salesP, botox, 3, batch1), itemId: botox.id, name: botox.name, qtyDispensed: 3, qtyUsed: 1, qtyDeposit: 2, expiry: lotExp }];
         var p1 = procLine(procs[0], 'ฉีดกรามทั้งสองข้าง');
         write(d1, rid1, base(rid1, d1, {
           Detail: 'ครั้งแรก: ฝากโบท็อกซ์ 2 ขวดไว้ใช้ครั้งถัดไป', Amount: p1.amount, SalesShare: round2_(p1.amount * salesP.commissionRate / 100),
@@ -6251,7 +6292,7 @@ function seedDemoData(token) {
         // วันนี้: ยาครบทุกแบบ
         var d2 = dayStr(0), rid2 = 'R' + nextSeq_('RECORD', 6), batch2 = 'WB' + nextSeq_('WITHDRAW_BATCH', 5);
         // ไม่คิดเงิน — ยาจากใบเบิก (วิตามินซีฉีด 2 ใช้ 2)
-        var wd2 = [{ withdrawId: addWithdrawal(d2, patient, salesP, vitC, 2, rid2, batch2), itemId: vitC.id, name: vitC.name, qtyDispensed: 2, qtyUsed: 2, qtyDeposit: 0, expiry: '' }];
+        var wd2 = [{ withdrawId: addWithdrawal(d2, salesP, vitC, 2, batch2), itemId: vitC.id, name: vitC.name, qtyDispensed: 2, qtyUsed: 2, qtyDeposit: 0, expiry: '' }];
         // ซื้อยาเพิ่มหน้าคลีนิค: (ไม่คิดค่ายา) ยาแก้ปวด 1 แผง + (คิดค่ายา) ครีมทาแผล 2 หลอด ที่ราคาขายตามจำนวน
         var creamPrice = seedTierPrice_(cream, 2);
         var medLines = [
@@ -6279,37 +6320,6 @@ function seedDemoData(token) {
           UseOwnMed: 'TRUE', OwnMedJSON: JSON.stringify(ownMed),
           UseMessenger: 'TRUE', MessengerJSON: JSON.stringify(messenger)
         }), [{ doctorId: dA.id, base: amount2 }]);
-      })();
-
-      // สถานะการรักษา — every customer who has arrived has the day's queue number (in order of arrival: those already
-      // treated first, then the ones with a doctor, then the ones still waiting) and the doctor they saw / are seeing.
-      (function () {
-        var today = dayStr(0);
-        var docOf = function (r, fallback) { var sh = recordDoctorShares_(r)[0]; return sh ? { id: sh.doctorId, name: sh.name } : fallback; };
-        var rows = getRows_(recSheet).filter(function (r) { return r.Status !== 'cancelled'; });
-        var write = function (r) { updateRowByIndex_(recSheet, CONFIG.HEADERS.Records, r._row, r); };
-        // 1. visits that are already treated (รอชำระเงิน / เสร็จสิ้น), oldest day first
-        rows.filter(function (r) { return visitStatusOf_(r) !== 'dispensed'; })
-          .sort(function (a, b) { return dateStr_(a.Date).localeCompare(dateStr_(b.Date)) || String(a.RID).localeCompare(String(b.RID)); })
-          .forEach(function (r) {
-            var day = dateStr_(r.Date), d = docOf(r, { id: doctors[0].id, name: doctors[0].name });
-            r.QueueDate = day; r.QueueDoctor = nextQueueNo_('D', day); r.VisitDoctorID = d.id; r.VisitDoctorName = d.name;
-            write(r);
-          });
-        // 2. the จัดยา-เบิกยา-only records, in order: two stay จัดยาแล้ว (dispensed in advance), two have arrived (รอพบแพทย์),
-        //    two are with a doctor (different doctors). The ones with a doctor arrived first, so they take the earlier numbers.
-        var onlyDispensed = rows.filter(function (r) { return visitStatusOf_(r) === 'dispensed' && !recordHasContent_(r); })
-          .sort(function (a, b) { return String(a.RID).localeCompare(String(b.RID)); });
-        var plan = [['dispensed'], ['dispensed'], ['waiting_doctor'], ['waiting_doctor'], ['with_doctor', 0], ['with_doctor', 1]];
-        var order = [4, 5, 2, 3];
-        order.forEach(function (idx) {
-          var r = onlyDispensed[idx], step = plan[idx];
-          if (!r) return;
-          var doc = step[1] != null ? { id: doctors[step[1] % doctors.length].id, name: doctors[step[1] % doctors.length].name } : null;
-          r.VisitStatus = 'dispensed';
-          applyVisitStatus_(r, step[0], today, true, doc);
-          write(r);
-        });
       })();
 
       events.sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : a.idx - b.idx; });
@@ -7235,18 +7245,22 @@ function backupPlan_(cutoff) {
     plan.move[name] = []; plan.keep[name] = [];
     rows.forEach(function (r) { (fn(r) ? plan.move[name] : plan.keep[name]).push(r); });
   };
-  var rids = {}, movedRid = {};
-  records.forEach(function (r) { rids[r.RID] = true; });
+  var movedRid = {};
   split('Records', records, function (r) {
     var done = (r.Status === 'paid' || r.Status === 'cancelled') && dateStr_(r.Date) < cutoff;
     if (done) movedRid[r.RID] = true;
     return done;
   });
-  // a line goes with its record; a line whose record is gone (or never had one) goes when it is old enough
-  split('MedWithdrawals', wds, function (w) {
-    if (w.RecordID && rids[w.RecordID]) return !!movedRid[w.RecordID];
-    return dateStr_(w.Date) < cutoff;
+  // a ใบจัดยา goes whole once it is old enough, nothing is left on it and every record that took from it goes too
+  var usage = withdrawUsage_(records), stays = {};
+  wds.forEach(function (w) {
+    var u = usage[w.WithdrawID] || {};
+    if (!(dateStr_(w.Date) < cutoff) || wdRemaining_(w, u.used) > 0 || (u.records || []).some(function (r) { return !movedRid[r.RID]; })) stays[wdDocId_(w)] = true;
   });
+  split('MedWithdrawals', wds, function (w) { return !stays[wdDocId_(w)]; });
+  var carried = carryWithdrawUsage_(plan.keep.MedWithdrawals, plan.move.Records);
+  plan.keep.MedWithdrawals = carried.rows;
+  plan.dirty = { MedWithdrawals: carried.changed };
   var latest = {};
   logs.forEach(function (l) {
     var cur = latest[l.ItemID];
@@ -7435,7 +7449,7 @@ function backupData(token, payload) {
       // 3. remove what was moved: each sheet is rewritten with only the rows that stay
       BACKUP_SHEETS_.forEach(function (b) {
         var headers = CONFIG.HEADERS[b[0]], sh = getSheet_(CONFIG.SHEETS[b[1]]);
-        if (!plan.move[b[0]].length) return;
+        if (!plan.move[b[0]].length && !plan.dirty[b[0]]) return;
         var keep = backupValues_(b[0], headers, plan.keep[b[0]]);
         var last = sh.getLastRow();
         if (last > 1) sh.getRange(2, 1, last - 1, headers.length).clearContent();
