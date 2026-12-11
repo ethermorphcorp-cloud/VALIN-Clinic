@@ -6369,11 +6369,13 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
           }).join('') + '<tr style="background:' + soft + ';border-top:1px solid ' + line + ';font-weight:700"><td colspan="' + lead.length + '" style="padding:7px 5px;text-align:left">รวม ' + esc(b.label) + (sView === 'doc' ? ' · ' + esc(b.salesName) : '') + '</td>' + tdr(baht(b.rate), '#2E7D5B', true) +
             tdr(nonZeroAmt(b.customer) ? baht(b.customer) : '', ink, true) + tdr(nonZeroAmt(b.refund) ? baht(b.refund) : '', '#C0392B', true) + tdEmpty() + '</tr>';
         }).join('') + '</tbody>';
-      // ยอดเรียกเก็บจากเซลล์ (รวมเรทส่งคลีนิค) − ส่วนต่างคืนเซลล์ (รวม) = ยอดสุทธิ (highlighted; red when below 0).
+      // ยอดเรียกเก็บจากเซลล์ (รวมเรทส่งคลีนิค) − ยอดเก็บเงินลูกค้า (รวมเก็บลูกค้า) = ยอดสุทธิ (highlighted; red when below 0).
+      // What a customer paid is already with the clinic, so all of it comes off — not only the ส่วนต่างคืนเซลล์ (that would charge
+      // the sales the rate of an item the customer already paid for). Per line: no customer payment = the rate, else −ส่วนต่าง.
       totals = [
         ['ยอดเรียกเก็บจากเซลล์ (บาท)', D.totalRate],
-        ['ส่วนต่างคืนเซลล์ (บาท)', D.totalRefund],
-        ['ยอดสุทธิ (บาท)', Math.round(((Number(D.totalRate) || 0) - (Number(D.totalRefund) || 0)) * 100) / 100]
+        ['ยอดเก็บเงินลูกค้า (บาท)', D.totalCustomer],
+        ['ยอดสุทธิ (บาท)', Math.round(((Number(D.totalRate) || 0) - (Number(D.totalCustomer) || 0)) * 100) / 100]
       ];
     } else if (kind === 'deposit') {
       var two = function (top, sub) { return esc(top || '-') + (sub ? '<div style="font-size:9px;color:' + muted + '">' + esc(sub) + '</div>' : ''); };
@@ -6403,10 +6405,10 @@ input:focus,select:focus,textarea:focus,.input:focus{outline:none;border-color:v
       var sc = function (v, right, extra) { return '<td style="padding:5px 8px;border-top:1px solid ' + line + ';text-align:' + (right ? 'right;white-space:nowrap' : 'left') + (extra || '') + '">' + v + '</td>'; };
       var sh = function (t, right) { return '<th style="padding:6px 8px;font-size:9px;font-weight:600;color:' + muted + ';background:' + soft + ';text-align:' + (right ? 'right' : 'left') + '">' + t + '</th>'; };
       salesSum = '<div style="flex:1;min-width:0;border:1px solid ' + line + ';border-radius:8px;overflow:hidden"><table style="width:100%;border-collapse:collapse;font-size:10px">' +
-        '<thead><tr>' + sh('สรุปยอดรวมแต่ละเซลล์') + sh('เรียกเก็บจากเซลล์', true) + sh('ส่วนต่างคืนเซลล์', true) + sh('ยอดสุทธิ', true) + '</tr></thead><tbody>' +
+        '<thead><tr>' + sh('สรุปยอดรวมแต่ละเซลล์') + sh('เรียกเก็บจากเซลล์', true) + sh('เก็บเงินลูกค้า', true) + sh('ยอดสุทธิ', true) + '</tr></thead><tbody>' +
         D.bySales.map(function (b) {
-          var net = Math.round(((Number(b.rate) || 0) - (Number(b.refund) || 0)) * 100) / 100;
-          return '<tr>' + sc(esc(b.salesName)) + sc(baht(b.rate), true) + sc(baht(b.refund), true) + sc(baht(net), true, ';font-weight:700' + (net < 0 ? ';color:#C0392B' : '')) + '</tr>';
+          var net = Math.round(((Number(b.rate) || 0) - (Number(b.customer) || 0)) * 100) / 100;
+          return '<tr>' + sc(esc(b.salesName)) + sc(baht(b.rate), true) + sc(baht(b.customer), true) + sc(baht(net), true, ';font-weight:700' + (net < 0 ? ';color:#C0392B' : '')) + '</tr>';
         }).join('') + '</tbody></table></div>';
     }
     var totalBox = kind === 'deposit' ? '<div style="text-align:right;margin-top:10px;font-size:11px;color:' + muted + '">รวม ' + D.rows.length + ' แถว</div>' : '<div style="display:flex;justify-content:flex-end;align-items:flex-start;gap:12px;margin-top:12px">' + salesSum +
